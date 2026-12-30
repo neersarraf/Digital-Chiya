@@ -78,6 +78,26 @@ publicRouter.get('/app-version', async (_req, res) => {
   }
 });
 
+// GET /api/download-app - Direct 1-click redirect to the latest Android APK download link
+publicRouter.get('/download-app', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  try {
+    await ensureSeeded();
+    const settings = await getSettingsMap();
+    const rawApkUrl = String(settings['android_apk_url'] || '').trim();
+    if (rawApkUrl && isSafeUpdateDownloadUrl(rawApkUrl)) {
+      res.redirect(302, rawApkUrl);
+      return;
+    }
+    res.status(404).json({
+      error: 'Direct Android APK link is not configured yet. Push to GitHub to generate siya-chiya.apk and save its release URL in Admin Settings.',
+    });
+  } catch (error) {
+    console.error('Download app redirect error:', error);
+    res.status(500).json({ error: 'Unable to fetch Android APK download link right now.' });
+  }
+});
+
 // GET /api/storefront - Complete public catalog, customizations, Birgunj zones, settings & reviews
 publicRouter.get('/storefront', async (_req, res) => {
   try {

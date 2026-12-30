@@ -1,0 +1,82 @@
+name: Build & Release Siya Chiya Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java 17 (Android Gradle)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install web dependencies
+        run: npm install --legacy-peer-deps --no-audit --no-fund
+
+      - name: Build production web bundle
+        run: npm run build
+
+      - name: Install Capacitor Android tooling
+        run: npm install --no-save --legacy-peer-deps --no-audit --no-fund @capacitor/core@6.2.0 @capacitor/cli@6.2.0 @capacitor/android@6.2.0
+
+      - name: Configure server URL if custom variable is set
+        env:
+          APP_SERVER_URL: ${{ vars.APP_SERVER_URL }}
+        run: |
+          if [ -n "$APP_SERVER_URL" ]; then
+            node -e '
+              const fs = require("fs");
+              const cfg = JSON.parse(fs.readFileSync("capacitor.config.json", "utf8"));
+              cfg.server = cfg.server || {};
+              cfg.server.url = process.env.APP_SERVER_URL;
+              fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
+            '
+          fi
+
+      - name: Generate and sync Android project
+        run: |
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+          chmod +x android/gradlew
+
+      - name: Build installable Android APK
+        working-directory: android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Copy built APK
+        run: cp android/app/build/outputs/apk/debug/app-debug.apk siya-chiya.apk
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: siya-chiya-android-apk
+          path: siya-chiya.apk
+
+      - name: Publish direct-download APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Siya Chiya Android App (Latest)
+          body: |
+            Direct 1-click Android APK download for **Siya Chiya Birgunj**.
+            Download link: `https://github.com/${{ github.repository }}/releases/latest/download/siya-chiya.apk`
+          files: siya-chiya.apk
+          make_latest: true

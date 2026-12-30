@@ -1,0 +1,10 @@
+{
+  "appId": "np.com.siyachiya.app",
+  "appName": "Siya Chiya",
+  "webDir": "dist",
+  "server": {
+    "url": "https://ais-pre-a43itaaktnsaqk6v7ju6qg-89368917782.asia-east1.run.app",
+    "androidScheme": "https",
+    "cleartext": false
+  }
+}
