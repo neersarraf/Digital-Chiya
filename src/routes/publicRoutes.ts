@@ -22,6 +22,8 @@ import { optionalAuth, requireAuth, type AuthRequest } from '../middleware/auth.
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const SERVER_BOOT_BUILD_ID = Date.now().toString(36);
+const DEFAULT_ANDROID_APK_URL =
+  'https://github.com/neersarraf/Digital-Chiya/releases/latest/download/siya-chiya.apk';
 
 function getPackageVersion(): string {
   try {
@@ -47,8 +49,8 @@ publicRouter.get('/app-version', async (_req, res) => {
       ? normalizeVersionString(settings['app_latest_version'])
       : pkgVersion;
     const effectiveVersion = compareSemver(configuredVersion, pkgVersion) >= 0 ? configuredVersion : pkgVersion;
-    const rawApkUrl = String(settings['android_apk_url'] || '').trim();
-    const androidApkUrl = isSafeUpdateDownloadUrl(rawApkUrl) ? rawApkUrl : '';
+    const rawApkUrl = String(settings['android_apk_url'] || DEFAULT_ANDROID_APK_URL).trim();
+    const androidApkUrl = isSafeUpdateDownloadUrl(rawApkUrl) ? rawApkUrl : DEFAULT_ANDROID_APK_URL;
 
     res.json({
       version: effectiveVersion,
@@ -70,7 +72,7 @@ publicRouter.get('/app-version', async (_req, res) => {
       packageVersion: pkgVersion,
       buildId: `${pkgVersion}-${SERVER_BOOT_BUILD_ID}`,
       releaseNotes: '',
-      androidApkUrl: '',
+      androidApkUrl: DEFAULT_ANDROID_APK_URL,
       forceUpdate: false,
       inAppInstallSupported: true,
       checkedAt: new Date().toISOString(),
@@ -84,17 +86,12 @@ publicRouter.get('/download-app', async (_req, res) => {
   try {
     await ensureSeeded();
     const settings = await getSettingsMap();
-    const rawApkUrl = String(settings['android_apk_url'] || '').trim();
-    if (rawApkUrl && isSafeUpdateDownloadUrl(rawApkUrl)) {
-      res.redirect(302, rawApkUrl);
-      return;
-    }
-    res.status(404).json({
-      error: 'Direct Android APK link is not configured yet. Push to GitHub to generate siya-chiya.apk and save its release URL in Admin Settings.',
-    });
+    const rawApkUrl = String(settings['android_apk_url'] || DEFAULT_ANDROID_APK_URL).trim();
+    const targetUrl = rawApkUrl && isSafeUpdateDownloadUrl(rawApkUrl) ? rawApkUrl : DEFAULT_ANDROID_APK_URL;
+    res.redirect(302, targetUrl);
   } catch (error) {
     console.error('Download app redirect error:', error);
-    res.status(500).json({ error: 'Unable to fetch Android APK download link right now.' });
+    res.redirect(302, DEFAULT_ANDROID_APK_URL);
   }
 });
 
