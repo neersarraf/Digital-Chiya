@@ -1,0 +1,6 @@
+{
+  "name": "Siya Chiya — Birgunj Online Tea Ordering & Delivery",
+  "description": "Order freshly brewed Nepali Masala Chiya, Himalayan teas, cold beverages, and bakery snacks delivered across Birgunj, Parsa, Nepal.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
