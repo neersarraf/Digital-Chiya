@@ -81,6 +81,16 @@ export function PWAInstallButton({ variant = 'footer' }: { variant?: 'footer' | 
               </ol>
             )}
 
+            {!isIOS && (
+              <a
+                href="/api/download-app"
+                className="w-full py-2.5 rounded-lg bg-[#2D5A3D] hover:bg-[#234730] text-white text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download Android APK Directly
+              </a>
+            )}
+
             <button
               type="button"
               onClick={() => setShowGuide(false)}
@@ -102,7 +112,7 @@ export function OfflineIndicator() {
   return (
     <div
       role="status"
-      className="fixed bottom-4 left-4 z-50 flex items-center gap-2 rounded-lg bg-[#3B2314] border border-[#C89B6E]/40 px-3.5 py-2 text-xs font-medium text-[#FAF8F4] shadow-lg no-print"
+      className="fixed bottom-20 md:bottom-4 left-4 right-4 md:right-auto z-50 flex items-center gap-2 rounded-lg bg-[#3B2314] border border-[#C89B6E]/40 px-3.5 py-2 text-xs font-medium text-[#FAF8F4] shadow-lg no-print"
     >
       <WifiOff className="w-3.5 h-3.5 text-[#C89B6E]" />
       Offline Mode — Cached menu is shown. Reconnect to place orders.

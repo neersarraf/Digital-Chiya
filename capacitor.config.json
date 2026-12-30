@@ -3,8 +3,13 @@
   "appName": "Siya Chiya",
   "webDir": "dist",
   "server": {
-    "url": "https://ais-pre-a43itaaktnsaqk6v7ju6qg-89368917782.asia-east1.run.app",
+    "url": "https://siya-chiya-birgunj-online-tea-ordering-deliv-eow3-768015000840.asia-southeast1.run.app",
     "androidScheme": "https",
-    "cleartext": false
+    "cleartext": false,
+    "allowNavigation": [
+      "siya-chiya-birgunj-online-tea-ordering-deliv-eow3-768015000840.asia-southeast1.run.app",
+      "*.run.app",
+      "*.firebaseapp.com"
+    ]
   }
 }

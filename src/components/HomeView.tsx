@@ -1,18 +1,22 @@
-import { ArrowRight, Clock, Heart, MapPin, Phone, ShieldCheck, Star, Truck } from 'lucide-react';
+import { useState } from 'react';
+import { ArrowRight, Check, Clock, Copy, Heart, MapPin, Phone, ShieldCheck, Star, Truck } from 'lucide-react';
 import type { Language, Product, StorefrontData } from '../types';
 import { formatNpr } from '../utils/pricing';
 import { t } from '../utils/i18n';
+import type { RecentOrderSummary } from '../utils/recentOrders';
 import { SafeImage } from './SafeImage';
 
 interface HomeViewProps {
   storefront: StorefrontData;
   lang: Language;
   wishlistIds: number[];
+  latestRecentOrder?: RecentOrderSummary | null;
   onToggleWishlist: (productId: number) => void;
   onSelectProduct: (product: Product) => void;
   onGoMenu: (categorySlug?: string) => void;
   onGoContact: () => void;
   onGoAccount: () => void;
+  onTrackRecentOrder?: (order: RecentOrderSummary) => void;
 }
 
 const HERO_IMG = '/src/assets/images/hero_masala_chiya_1798616929804.jpg';
@@ -21,12 +25,25 @@ export function HomeView({
   storefront,
   lang,
   wishlistIds,
+  latestRecentOrder,
   onToggleWishlist,
   onSelectProduct,
   onGoMenu,
   onGoContact,
   onGoAccount,
+  onTrackRecentOrder,
 }: HomeViewProps) {
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+
+  const handleCopyCoupon = (code: string) => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      navigator.clipboard.writeText(code).catch(() => {});
+    }
+    setCopiedCode(code);
+    setTimeout(() => {
+      setCopiedCode((prev) => (prev === code ? null : prev));
+    }, 2200);
+  };
   const featured = storefront.products.filter((p) => p.isFeatured && p.isAvailable).slice(0, 6);
   const bestsellers = storefront.products.filter((p) => p.isBestseller && p.isAvailable).slice(0, 3);
   const { settings, deliveryZones, activeCoupons, reviews } = storefront;
@@ -36,6 +53,34 @@ export function HomeView({
 
   return (
     <div className="space-y-20 pb-20">
+      {/* Quick 1-Tap Track Bar for Recent Device Order */}
+      {latestRecentOrder && onTrackRecentOrder && (
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-5">
+          <div className="rounded-xl bg-[#F4FAF6] border border-[#CBE0D1] px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <Truck className="w-4 h-4 text-[#2D5A3D] shrink-0" />
+              <div className="min-w-0 text-xs">
+                <p className="font-semibold text-[#231710] truncate">
+                  {t('trackLatestOrder', lang)} ·{' '}
+                  <span className="font-mono">{latestRecentOrder.orderNumber}</span>
+                </p>
+                <p className="text-[#5C4B3E]">
+                  {formatNpr(latestRecentOrder.grandTotalNpr)} · Live Birgunj order updates
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onTrackRecentOrder(latestRecentOrder)}
+              className="px-4 py-2 rounded-lg bg-[#2D5A3D] hover:bg-[#234730] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              {t('navTrack', lang)}
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Live Shop Open/Busy/Closed Notice */}
       {shopStatus === 'CLOSED' && (
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
@@ -155,20 +200,32 @@ export function HomeView({
               </p>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {activeCoupons.slice(0, 2).map((c) => (
-                <div
-                  key={c.code}
-                  className="rounded-lg bg-white/8 border border-white/15 px-4 py-3"
-                >
-                  <div className="flex items-center justify-between gap-4">
-                    <span className="font-mono text-sm font-semibold text-[#F4D5A6]">{c.code}</span>
-                    <span className="text-xs text-white/80 font-mono tabular-nums">
-                      Min {formatNpr(c.minOrderNpr)}
-                    </span>
-                  </div>
-                  <p className="text-xs text-[#E2D8C7] mt-1">{c.description}</p>
-                </div>
-              ))}
+              {activeCoupons.slice(0, 2).map((c) => {
+                const isCopied = copiedCode === c.code;
+                return (
+                  <button
+                    key={c.code}
+                    type="button"
+                    onClick={() => handleCopyCoupon(c.code)}
+                    className="text-left rounded-lg bg-white/8 hover:bg-white/14 border border-white/15 px-4 py-3 transition-colors"
+                  >
+                    <div className="flex items-center justify-between gap-4">
+                      <span className="font-mono text-sm font-semibold text-[#F4D5A6] inline-flex items-center gap-1.5">
+                        {c.code}
+                        {isCopied ? (
+                          <Check className="w-3.5 h-3.5 text-[#6FCF97]" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5 text-white/70" />
+                        )}
+                      </span>
+                      <span className="text-xs text-white/80 font-mono tabular-nums">
+                        {isCopied ? t('copiedCode', lang) : `Min ${formatNpr(c.minOrderNpr)}`}
+                      </span>
+                    </div>
+                    <p className="text-xs text-[#E2D8C7] mt-1">{c.description}</p>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </section>

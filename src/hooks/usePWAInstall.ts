@@ -11,7 +11,11 @@ export function usePWAInstall() {
   const [isIOS, setIsIOS] = useState(false);
 
   useEffect(() => {
+    const isNativeApp = Boolean(
+      window.Capacitor?.isNativePlatform?.() || window.AndroidUpdater,
+    );
     const isStandalone =
+      isNativeApp ||
       window.matchMedia('(display-mode: standalone)').matches ||
       (window.navigator as unknown as { standalone?: boolean }).standalone === true;
     setIsInstalled(isStandalone);

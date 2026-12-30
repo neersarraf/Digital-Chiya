@@ -11,12 +11,14 @@ import {
   Printer,
   RefreshCw,
   Search,
+  Share2,
   Truck,
   XCircle,
 } from 'lucide-react';
 import type { Language, OrderRecord, PaymentGatewayInfo } from '../types';
 import { canCustomerCancelOrder, formatNpr, ORDER_WORKFLOW_STEPS } from '../utils/pricing';
 import { ORDER_STATUS_LABELS, t } from '../utils/i18n';
+import type { RecentOrderSummary } from '../utils/recentOrders';
 import { apiRequest } from '../lib/api';
 import {
   requestNotificationPermission,
@@ -30,6 +32,8 @@ interface OrderTrackViewProps {
   initialPaymentAction: Record<string, unknown> | null;
   paymentGateways?: PaymentGatewayInfo;
   settings?: Record<string, string>;
+  recentOrders?: RecentOrderSummary[];
+  quickLookupTarget?: RecentOrderSummary | null;
   lang: Language;
   onOrderCancelled?: () => void;
 }
@@ -39,6 +43,8 @@ export function OrderTrackView({
   initialPaymentAction,
   paymentGateways,
   settings,
+  recentOrders = [],
+  quickLookupTarget,
   lang,
   onOrderCancelled,
 }: OrderTrackViewProps) {
@@ -69,8 +75,9 @@ export function OrderTrackView({
   const [cancelling, setCancelling] = useState(false);
   const [cancelFeedback, setCancelFeedback] = useState<string | null>(null);
 
-  // 80mm thermal bill modal
+  // 80mm thermal bill modal & share state
   const [showThermalBill, setShowThermalBill] = useState(false);
+  const [shareFeedback, setShareFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     if (initialOrder) {
@@ -125,9 +132,36 @@ export function OrderTrackView({
     },
   });
 
+  useEffect(() => {
+    if (quickLookupTarget) {
+      setOrderNumberInput(quickLookupTarget.orderNumber);
+      setPhoneInput(quickLookupTarget.customerPhone);
+      fetchOrder(quickLookupTarget.orderNumber, quickLookupTarget.customerPhone);
+    }
+  }, [quickLookupTarget, fetchOrder]);
+
   const handleLookup = (e: React.FormEvent) => {
     e.preventDefault();
     fetchOrder(orderNumberInput, phoneInput);
+  };
+
+  const handleShareOrder = async () => {
+    if (!order) return;
+    const trackUrl = `${window.location.origin}/?track=${encodeURIComponent(order.orderNumber)}`;
+    const text = `Track Siya Chiya Birgunj order ${order.orderNumber} (${ORDER_STATUS_LABELS[order.status]?.[lang] || order.status}): ${trackUrl}`;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.share) {
+        await navigator.share({ title: `Siya Chiya Order ${order.orderNumber}`, text, url: trackUrl });
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.clipboard) {
+        await navigator.clipboard.writeText(trackUrl);
+        setShareFeedback('Tracking link copied!');
+        setTimeout(() => setShareFeedback(null), 2500);
+      }
+    } catch {
+      // User dismissed share sheet
+    }
   };
 
   const handleEnableAlerts = async () => {
@@ -278,6 +312,36 @@ export function OrderTrackView({
         </div>
       </form>
 
+      {recentOrders.length > 0 && (
+        <div className="no-print bg-white rounded-xl border border-[#E6DEC8] p-4 space-y-2.5">
+          <p className="text-xs font-semibold text-[#4A3B31]">{t('recentOrdersHeading', lang)}</p>
+          <div className="divide-y divide-[#F0E9DC]">
+            {recentOrders.map((rec) => (
+              <button
+                key={rec.orderNumber}
+                type="button"
+                onClick={() => {
+                  setOrderNumberInput(rec.orderNumber);
+                  setPhoneInput(rec.customerPhone);
+                  fetchOrder(rec.orderNumber, rec.customerPhone);
+                }}
+                className="w-full py-2.5 flex items-center justify-between gap-3 text-left hover:bg-[#FAF8F4] px-2 rounded-lg transition-colors"
+              >
+                <div>
+                  <span className="font-mono text-xs font-semibold text-[#231710]">{rec.orderNumber}</span>
+                  <span className="text-xs text-[#6B584B] ml-2">
+                    {new Date(rec.placedAt).toLocaleDateString()}
+                  </span>
+                </div>
+                <span className="font-mono tabular-nums text-xs font-semibold text-[#2D5A3D]">
+                  {formatNpr(rec.grandTotalNpr)}
+                </span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {error && (
         <div role="alert" className="p-4 rounded-xl bg-[#FDF2F0] border border-[#E6BDB7] text-sm text-[#9E3A2F]">
           {error}
@@ -296,6 +360,14 @@ export function OrderTrackView({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2 no-print">
+              <button
+                type="button"
+                onClick={handleShareOrder}
+                className="px-3.5 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-medium inline-flex items-center gap-1.5"
+              >
+                <Share2 className="w-3.5 h-3.5" />
+                {shareFeedback || t('shareOrder', lang)}
+              </button>
               <button
                 type="button"
                 onClick={() => fetchOrder(order.orderNumber, phoneInput || order.customerPhone)}

@@ -28,17 +28,37 @@ import { AdminDashboardView } from './components/AdminDashboardView';
 import { DeliveryDashboardView } from './components/DeliveryDashboardView';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { PWAUpdateBanner } from './components/PWAUpdateBanner';
+import { MobileBottomNav, MobileFloatingBagBar } from './components/MobileAppChrome';
 import { useLiveEvents } from './hooks/useLiveEvents';
 import { checkForAppUpdate, CURRENT_APP_VERSION } from './lib/inAppUpdater';
+import {
+  isRecentOrderWithinHours,
+  loadRecentOrdersFromStorage,
+  saveRecentOrdersToStorage,
+  upsertRecentOrderList,
+  type RecentOrderSummary,
+} from './utils/recentOrders';
 
 const CART_STORAGE_KEY = 'siya_chiya_cart_v1';
+const LANG_STORAGE_KEY = 'siya_chiya_lang_v1';
 
 export default function App() {
   const [view, setView] = useState<AppView>('home');
   const [menuCategorySlug, setMenuCategorySlug] = useState<string>('all');
-  const [lang, setLang] = useState<Language>('en');
+  const [lang, setLang] = useState<Language>(() => {
+    try {
+      const saved = localStorage.getItem(LANG_STORAGE_KEY);
+      return saved === 'ne' ? 'ne' : 'en';
+    } catch {
+      return 'en';
+    }
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [promoDismissed, setPromoDismissed] = useState(false);
+  const [recentOrders, setRecentOrders] = useState<RecentOrderSummary[]>(() =>
+    loadRecentOrdersFromStorage(),
+  );
+  const [quickLookupTarget, setQuickLookupTarget] = useState<RecentOrderSummary | null>(null);
 
   const [storefront, setStorefront] = useState<StorefrontData | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -75,7 +95,7 @@ export default function App() {
   const [wishlistIds, setWishlistIds] = useState<number[]>([]);
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
 
-  // Persist cart
+  // Persist cart & language preference
   useEffect(() => {
     try {
       localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(cart));
@@ -83,6 +103,14 @@ export default function App() {
       // ignore storage quota errors
     }
   }, [cart]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LANG_STORAGE_KEY, lang);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [lang]);
 
   const loadStorefront = useCallback(async () => {
     try {
@@ -246,6 +274,13 @@ export default function App() {
   };
 
   const cartCount = cart.reduce((s, i) => s + i.quantity, 0);
+  const cartSubtotalNpr = cart.reduce((s, i) => s + i.unitPriceNpr * i.quantity, 0);
+  const latestActiveRecentOrder =
+    recentOrders.find(
+      (r) =>
+        isRecentOrderWithinHours(r.placedAt, 6) &&
+        !['DELIVERED', 'CANCELLED', 'REJECTED'].includes(r.status),
+    ) || null;
   const promoText = storefront?.settings['promo_banner_text'];
   const showPromo =
     !promoDismissed &&
@@ -368,6 +403,25 @@ export default function App() {
                 {label}
               </button>
             ))}
+            <div className="pt-2 mt-1 border-t border-[#EFE8DC] flex items-center justify-between gap-2">
+              <span className="text-xs text-[#6B584B]">Language / भाषा</span>
+              <div className="inline-flex p-0.5 rounded-lg bg-[#EFE8DC] text-xs">
+                <button
+                  type="button"
+                  onClick={() => setLang('en')}
+                  className={`px-2.5 py-1 rounded-md ${lang === 'en' ? 'bg-white text-[#231710] font-semibold' : 'text-[#5C4B3E]'}`}
+                >
+                  English
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLang('ne')}
+                  className={`px-2.5 py-1 rounded-md ${lang === 'ne' ? 'bg-white text-[#231710] font-semibold' : 'text-[#5C4B3E]'}`}
+                >
+                  नेपाली
+                </button>
+              </div>
+            </div>
             <PWAInstallButton variant="drawer" />
           </nav>
         )}
@@ -398,6 +452,7 @@ export default function App() {
                 storefront={storefront}
                 lang={lang}
                 wishlistIds={wishlistIds}
+                latestRecentOrder={latestActiveRecentOrder}
                 onToggleWishlist={handleToggleWishlist}
                 onSelectProduct={(p) => {
                   setEditingCartItem(null);
@@ -406,6 +461,10 @@ export default function App() {
                 onGoMenu={(slug) => navigate('menu', slug || 'all')}
                 onGoContact={() => navigate('contact')}
                 onGoAccount={() => navigate('account')}
+                onTrackRecentOrder={(rec) => {
+                  setQuickLookupTarget(rec);
+                  navigate('track');
+                }}
               />
             )}
 
@@ -441,6 +500,17 @@ export default function App() {
                 onOrderSuccess={(order, paymentAction) => {
                   setTrackedOrder(order);
                   setTrackedPaymentAction(paymentAction);
+                  setRecentOrders((prev) => {
+                    const next = upsertRecentOrderList(prev, {
+                      orderNumber: order.orderNumber,
+                      customerPhone: order.customerPhone,
+                      grandTotalNpr: order.grandTotalNpr,
+                      status: order.status,
+                      placedAt: order.createdAt || new Date().toISOString(),
+                    });
+                    saveRecentOrdersToStorage(next);
+                    return next;
+                  });
                   setCart([]);
                   setAppliedCoupon(null);
                   if (user) refreshAuthMe();
@@ -455,6 +525,8 @@ export default function App() {
                 initialPaymentAction={trackedPaymentAction}
                 paymentGateways={storefront.paymentGateways}
                 settings={storefront.settings}
+                recentOrders={recentOrders}
+                quickLookupTarget={quickLookupTarget}
                 lang={lang}
                 onOrderCancelled={() => {
                   if (user) refreshAuthMe();
@@ -513,7 +585,11 @@ export default function App() {
       </main>
 
       {/* Clean Footer with Language Switcher & Staff Portals */}
-      <footer className="bg-[#231710] text-[#E6DEC8] border-t border-[#3B2314] no-print">
+      <footer
+        className={`bg-[#231710] text-[#E6DEC8] border-t border-[#3B2314] no-print ${
+          view !== 'admin' && view !== 'delivery' ? 'pb-20 md:pb-0' : ''
+        }`}
+      >
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 grid grid-cols-1 md:grid-cols-4 gap-8 text-sm">
           <div className="space-y-3">
             <div className="flex items-center gap-2.5">
@@ -617,11 +693,28 @@ export default function App() {
           target="_blank"
           rel="noreferrer"
           aria-label="Order or chat on WhatsApp"
-          className="fixed bottom-5 right-5 z-30 w-12 h-12 rounded-full bg-[#25D366] hover:bg-[#1EBE5D] text-white shadow-lg flex items-center justify-center transition-transform hover:scale-105 no-print"
+          className={`fixed right-5 z-30 w-12 h-12 rounded-full bg-[#25D366] hover:bg-[#1EBE5D] text-white shadow-lg flex items-center justify-center transition-transform hover:scale-105 no-print ${
+            cartCount > 0 ? 'bottom-36 md:bottom-5' : 'bottom-20 md:bottom-5'
+          }`}
         >
           <MessageCircle className="w-6 h-6" />
         </a>
       )}
+
+      {/* Mobile Sticky View Bag Bar & Native Bottom Navigation */}
+      <MobileFloatingBagBar
+        activeView={view}
+        itemCount={cartCount}
+        subtotalNpr={cartSubtotalNpr}
+        lang={lang}
+        onOpenBag={() => setCartOpen(true)}
+      />
+      <MobileBottomNav
+        activeView={view}
+        lang={lang}
+        hasActiveRecentOrder={Boolean(latestActiveRecentOrder)}
+        onNavigate={(nextView) => navigate(nextView, nextView === 'menu' ? 'all' : undefined)}
+      />
 
       {/* Customization Modal */}
       {customizingProduct && storefront && (

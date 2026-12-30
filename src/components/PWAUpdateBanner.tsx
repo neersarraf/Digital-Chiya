@@ -57,7 +57,7 @@ export function PWAUpdateBanner({ lang }: PWAUpdateBannerProps) {
     <div
       role="status"
       aria-live="polite"
-      className="fixed bottom-5 left-5 z-50 w-[calc(100vw-2.5rem)] max-w-sm rounded-xl bg-[#231710] text-[#FAF8F4] border border-[#5C4B3E] shadow-xl px-4 py-3 space-y-2.5 no-print"
+      className="fixed bottom-20 md:bottom-5 left-5 z-50 w-[calc(100vw-2.5rem)] max-w-sm rounded-xl bg-[#231710] text-[#FAF8F4] border border-[#5C4B3E] shadow-xl px-4 py-3 space-y-2.5 no-print"
     >
       <div className="flex items-start gap-3">
         <div className="mt-0.5 shrink-0 text-[#F4D5A6]">

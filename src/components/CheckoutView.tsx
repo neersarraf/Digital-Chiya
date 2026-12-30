@@ -5,6 +5,7 @@ import {
   CalendarClock,
   CheckCircle2,
   Gift,
+  LocateFixed,
   MapPin,
   ShieldCheck,
   Wallet,
@@ -27,6 +28,7 @@ import {
   type PaymentMethod,
 } from '../utils/pricing';
 import { t } from '../utils/i18n';
+import { formatGoogleMapsPinUrl } from '../utils/recentOrders';
 import { apiRequest } from '../lib/api';
 
 interface CheckoutViewProps {
@@ -191,6 +193,35 @@ export function CheckoutView({
     redeemPointsInput,
     loyaltyMaxPct,
   ]);
+
+  const [locatingGps, setLocatingGps] = useState(false);
+  const [gpsFeedback, setGpsFeedback] = useState<string | null>(null);
+
+  const handleUseCurrentGps = () => {
+    setGpsFeedback(null);
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGpsFeedback('GPS location is not supported on this device.');
+      return;
+    }
+    setLocatingGps(true);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const pinUrl = formatGoogleMapsPinUrl(pos.coords.latitude, pos.coords.longitude);
+        if (pinUrl) {
+          setMapLink(pinUrl);
+          setGpsFeedback('Exact GPS pin attached for your Birgunj rider.');
+        } else {
+          setGpsFeedback('Unable to read valid GPS coordinates.');
+        }
+        setLocatingGps(false);
+      },
+      () => {
+        setGpsFeedback('Location permission denied — you can still paste a Google Maps link or enter your landmark.');
+        setLocatingGps(false);
+      },
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 },
+    );
+  };
 
   const applySavedAddress = (addr: SavedAddress) => {
     setZoneId(addr.zoneId);
@@ -483,9 +514,20 @@ export function CheckoutView({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
-                <label htmlFor="checkout-map" className="block text-xs font-medium text-[#4A3B31] mb-1">
-                  Google Maps Location Link (Optional)
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <label htmlFor="checkout-map" className="block text-xs font-medium text-[#4A3B31]">
+                    Google Maps Location Link (Optional)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleUseCurrentGps}
+                    disabled={locatingGps}
+                    className="text-[11px] font-semibold text-[#2D5A3D] hover:underline inline-flex items-center gap-1 disabled:opacity-60"
+                  >
+                    <LocateFixed className="w-3.5 h-3.5" />
+                    {locatingGps ? t('locatingGps', lang) : t('useMyGps', lang)}
+                  </button>
+                </div>
                 <input
                   id="checkout-map"
                   type="url"
@@ -494,6 +536,9 @@ export function CheckoutView({
                   placeholder="https://maps.google.com/..."
                   className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#D8CCB8] bg-[#FAF8F4]"
                 />
+                {gpsFeedback && (
+                  <p className="text-[11px] text-[#5C4B3E] mt-1">{gpsFeedback}</p>
+                )}
               </div>
               <div>
                 <label htmlFor="checkout-notes" className="block text-xs font-medium text-[#4A3B31] mb-1">

@@ -3,6 +3,7 @@
   "appId": "1:768015000840:web:a251e424316f28dcf9b8bd",
   "apiKey": "AIzaSyBgLy0FdaEbG8UWPzodwZmBQOUuCqSZcQk",
   "authDomain": "eminent-chess-g0h4j.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-siyachiyabirgunj-fe2c6de3-78fb-4842-bc13-bef491b243cf",
   "storageBucket": "eminent-chess-g0h4j.firebasestorage.app",
   "messagingSenderId": "768015000840",
   "measurementId": "",
