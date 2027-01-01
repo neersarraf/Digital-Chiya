@@ -261,6 +261,24 @@ export interface RiderCodSummary {
   totalCollectedNpr: number;
   totalSettledNpr: number;
   unsettledBalanceNpr: number;
+  todayCodOrders?: number;
+  todayCollectedNpr?: number;
+  todaySettledNpr?: number;
+  todayUnsettledNpr?: number;
+}
+
+export interface DailyCashSummary {
+  dateLabel: string;
+  totalOrdersCount: number;
+  completedOrdersCount: number;
+  totalCupsSold: number;
+  totalSalesNpr: number;
+  counterCashNpr: number;
+  riderCodCollectedTodayNpr: number;
+  riderCodSettledTodayNpr: number;
+  riderCodPendingTodayNpr: number;
+  digitalPaidNpr: number;
+  cashInShopDrawerNpr: number;
 }
 
 export interface CodSettlementRecord {

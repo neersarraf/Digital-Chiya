@@ -880,14 +880,16 @@ export function CheckoutView({
                 <span className="font-mono tabular-nums">−{formatNpr(totals.loyaltyDiscountNpr)}</span>
               </div>
             )}
-            <div className="flex justify-between text-[#6B584B]">
-              <span>
-                {t('deliveryCharge', lang)} ({activeZone?.name || 'Birgunj'})
-              </span>
-              <span className="font-mono tabular-nums">
-                {totals.deliveryChargeNpr === 0 ? t('free', lang) : formatNpr(totals.deliveryChargeNpr)}
-              </span>
-            </div>
+            {totals.deliveryChargeNpr > 0 && (
+              <div className="flex justify-between text-[#6B584B]">
+                <span>
+                  {t('deliveryCharge', lang)} ({activeZone?.name || 'Birgunj'})
+                </span>
+                <span className="font-mono tabular-nums">
+                  {formatNpr(totals.deliveryChargeNpr)}
+                </span>
+              </div>
+            )}
             <div className="flex justify-between pt-3 border-t border-[#E6DEC8] text-lg font-semibold text-[#231710]">
               <span>{t('grandTotal', lang)}</span>
               <span className="font-mono tabular-nums">{formatNpr(totals.grandTotalNpr)}</span>

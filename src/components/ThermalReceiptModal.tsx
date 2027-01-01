@@ -247,12 +247,14 @@ export function ThermalReceiptModal({
                       <span className="tabular-nums">-{formatNpr(order.loyaltyDiscountNpr ?? 0)}</span>
                     </div>
                   )}
-                  <div className="flex justify-between">
-                    <span>{t('deliveryCharge', lang)}</span>
-                    <span className="tabular-nums">
-                      {order.deliveryChargeNpr === 0 ? t('free', lang) : formatNpr(order.deliveryChargeNpr)}
-                    </span>
-                  </div>
+                  {order.deliveryChargeNpr > 0 && (
+                    <div className="flex justify-between">
+                      <span>{t('deliveryCharge', lang)}</span>
+                      <span className="tabular-nums">
+                        {formatNpr(order.deliveryChargeNpr)}
+                      </span>
+                    </div>
+                  )}
                   <div className="flex justify-between font-bold text-xs pt-1 border-t border-dashed border-black">
                     <span>{t('grandTotal', lang)}</span>
                     <span className="tabular-nums">{formatNpr(order.grandTotalNpr)}</span>

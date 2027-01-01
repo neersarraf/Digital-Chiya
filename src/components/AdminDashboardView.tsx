@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Banknote,
   BarChart3,
+  BellRing,
   Box,
   CalendarClock,
   Coffee,
@@ -10,6 +11,7 @@ import {
   LogOut,
   MapPin,
   MessageCircle,
+  PlusCircle,
   Printer,
   RefreshCw,
   Settings,
@@ -17,14 +19,17 @@ import {
   Tag,
   Users,
   UtensilsCrossed,
+  Volume2,
+  VolumeX,
   Wallet,
 } from 'lucide-react';
 import type { AuthUser, DeliveryZone, OrderRecord, Product, ProductCategory } from '../types';
 import { formatNpr, type OrderStatus, type PaymentStatus, type ShopStatus } from '../utils/pricing';
+import { getUnacknowledgedPendingIds } from '../utils/shopOps';
 import { apiRequest, setMemorySessionToken } from '../lib/api';
 import { logOutFirebase, signInWithGoogle } from '../lib/firebase';
 import {
-  playKitchenChime,
+  playOrderRingAlarm,
   showBrowserNotification,
   useLiveEvents,
 } from '../hooks/useLiveEvents';
@@ -49,9 +54,11 @@ import {
   buildWhatsAppOrderLink,
 } from './admin/AdminOperationsPanels';
 import { AdminPayrollPanel } from './admin/AdminPayrollPanel';
+import { AdminQuickOrderPanel } from './admin/AdminQuickOrderPanel';
 
 type AdminTab =
   | 'overview'
+  | 'quickOrder'
   | 'kitchen'
   | 'orders'
   | 'subscriptions'
@@ -116,6 +123,7 @@ export function AdminDashboardView({
   const [orderStatusFilter, setOrderStatusFilter] = useState('ALL');
   const [printState, setPrintState] = useState<{ order: OrderRecord; mode: 'kot' | 'bill' } | null>(null);
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [acknowledgedPendingIds, setAcknowledgedPendingIds] = useState<Set<number>>(() => new Set());
   const [shopStatus, setShopStatus] = useState<ShopStatus>('OPEN');
   const [shopSettings, setShopSettings] = useState<Record<string, string>>({});
   const [liveTick, setLiveTick] = useState(0);
@@ -177,13 +185,34 @@ export function AdminDashboardView({
     loadAll();
   }, [loadAll]);
 
-  // Real-time Admin SSE stream: bell chime + browser notification + auto-refresh!
+  const unacknowledgedPendingIds = getUnacknowledgedPendingIds(orders, acknowledgedPendingIds);
+  const ringingOrders = orders.filter((o) => unacknowledgedPendingIds.includes(o.id));
+
+  // Repeat loud shop-bell ring every 5 seconds while unaccepted online orders are waiting
+  useEffect(() => {
+    if (!isAdmin || !soundEnabled || unacknowledgedPendingIds.length === 0) return;
+    playOrderRingAlarm();
+    const timer = setInterval(() => {
+      playOrderRingAlarm();
+    }, 5000);
+    return () => clearInterval(timer);
+  }, [isAdmin, soundEnabled, unacknowledgedPendingIds.length]);
+
+  const handleSilenceAlarm = () => {
+    setAcknowledgedPendingIds((prev) => {
+      const next = new Set(prev);
+      for (const id of unacknowledgedPendingIds) next.add(id);
+      return next;
+    });
+  };
+
+  // Real-time Admin SSE stream: loud ring alarm + browser notification + auto-refresh
   useLiveEvents({
     channel: 'admin',
     enabled: isAdmin,
     onEvent: (msg) => {
       if (msg.event === 'order:created') {
-        if (soundEnabled) playKitchenChime();
+        if (soundEnabled) playOrderRingAlarm();
         const ordNo = typeof msg.data.orderNumber === 'string' ? msg.data.orderNumber : 'New Order';
         const cust = typeof msg.data.customerName === 'string' ? msg.data.customerName : 'Birgunj Customer';
         showBrowserNotification(`New Siya Chiya Order · ${ordNo}`, `Placed by ${cust}`);
@@ -434,13 +463,14 @@ export function AdminDashboardView({
 
   const NAV_ITEMS: Array<{ id: AdminTab; label: string; icon: typeof LayoutDashboard }> = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'quickOrder', label: 'New Phone / Shop Order', icon: PlusCircle },
     { id: 'kitchen', label: `Kitchen Queue (${activeKitchenCount})`, icon: UtensilsCrossed },
     { id: 'orders', label: `Orders (${orders.length})`, icon: ShoppingBag },
-    { id: 'subscriptions', label: 'Subscriptions', icon: CalendarClock },
-    { id: 'cod', label: 'COD Settlement', icon: Banknote },
+    { id: 'cod', label: 'COD & Daily Cash', icon: Banknote },
     { id: 'payroll', label: 'Salary & Commission', icon: Wallet },
     { id: 'products', label: 'Products & Menu', icon: Coffee },
     { id: 'delivery', label: 'Birgunj Delivery', icon: MapPin },
+    { id: 'subscriptions', label: 'Subscriptions', icon: CalendarClock },
     { id: 'coupons', label: 'Coupons', icon: Tag },
     { id: 'inventory', label: 'Inventory', icon: Box },
     { id: 'customers', label: 'Customers', icon: Users },
@@ -504,7 +534,44 @@ export function AdminDashboardView({
                 {NAV_ITEMS.find((n) => n.id === tab)?.label}
               </h1>
             </div>
-            <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setTab('quickOrder')}
+                className="px-3 py-1.5 rounded-lg bg-[#2D5A3D] hover:bg-[#234730] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+              >
+                <PlusCircle className="w-3.5 h-3.5" />
+                + Shop Order
+              </button>
+
+              {/* Global New-Order Bell Alarm Switch & Test Button */}
+              <div className="inline-flex rounded-lg border border-[#D8CCB8] bg-white overflow-hidden text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSoundEnabled((prev) => {
+                      const next = !prev;
+                      if (next) playOrderRingAlarm();
+                      return next;
+                    });
+                  }}
+                  className={`px-2.5 py-1.5 inline-flex items-center gap-1.5 ${
+                    soundEnabled ? 'bg-[#EAF4EE] text-[#2D5A3D]' : 'text-[#6B584B]'
+                  }`}
+                >
+                  {soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                  Bell {soundEnabled ? 'ON' : 'OFF'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => playOrderRingAlarm()}
+                  title="Test Order Ring Bell"
+                  className="px-2 py-1.5 border-l border-[#E6DEC8] text-[#4A3B31] hover:bg-[#FAF8F4]"
+                >
+                  Test
+                </button>
+              </div>
+
               {/* Quick Shop Open / Busy / Closed Switch */}
               <div className="inline-flex p-0.5 rounded-lg bg-[#EFE8DC] border border-[#DFD4C2] text-xs font-semibold">
                 {(
@@ -529,13 +596,57 @@ export function AdminDashboardView({
               <button
                 type="button"
                 onClick={loadAll}
-                className="px-3.5 py-2 rounded-lg border border-[#D8CCB8] bg-white text-xs font-semibold text-[#231710] inline-flex items-center gap-1.5"
+                className="px-3 py-1.5 rounded-lg border border-[#D8CCB8] bg-white text-xs font-semibold text-[#231710] inline-flex items-center gap-1.5"
               >
                 <RefreshCw className="w-3.5 h-3.5" />
                 Refresh
               </button>
             </div>
           </div>
+
+          {/* Incoming Online Order Ringing Alert Banner */}
+          {ringingOrders.length > 0 && (
+            <div
+              role="alert"
+              className="rounded-xl bg-[#FDF2E6] border-2 border-[#D9822B] p-4 flex flex-wrap items-center justify-between gap-3 no-print"
+            >
+              <div className="flex items-start gap-3">
+                <BellRing className="w-5 h-5 text-[#B25400] mt-0.5 shrink-0 animate-bounce" />
+                <div className="text-xs">
+                  <p className="font-semibold text-[#7A3800] text-sm">
+                    {ringingOrders.length} New Online Order{ringingOrders.length > 1 ? 's' : ''} Waiting!
+                  </p>
+                  <p className="text-[#6D471D] mt-0.5">
+                    {ringingOrders[0].orderNumber} · {ringingOrders[0].customerName} ·{' '}
+                    <span className="font-mono font-semibold">{formatNpr(ringingOrders[0].grandTotalNpr)}</span>
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleOrderStatus(ringingOrders[0].id, 'ORDER_CONFIRMED')}
+                  className="px-3.5 py-2 rounded-lg bg-[#2D5A3D] hover:bg-[#234730] text-white text-xs font-semibold"
+                >
+                  Accept {ringingOrders[0].orderNumber}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTab('orders')}
+                  className="px-3 py-2 rounded-lg bg-white border border-[#D8CCB8] text-[#231710] text-xs font-semibold"
+                >
+                  View Orders
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSilenceAlarm}
+                  className="px-3 py-2 rounded-lg border border-[#D9822B] text-[#7A3800] text-xs font-semibold hover:bg-white/60"
+                >
+                  Silence Bell
+                </button>
+              </div>
+            </div>
+          )}
 
           {error && (
             <div role="alert" className="p-3.5 rounded-lg bg-[#FDF2F0] border border-[#E6BDB7] text-xs text-[#9E3A2F]">
@@ -815,6 +926,22 @@ export function AdminDashboardView({
                 </div>
               )}
             </div>
+          )}
+
+          {tab === 'quickOrder' && (
+            <AdminQuickOrderPanel
+              products={products}
+              categories={categories}
+              zones={zones}
+              riders={riders}
+              onOrderCreated={async (created, openPrint) => {
+                await loadAll();
+                setLiveTick((t) => t + 1);
+                if (openPrint) {
+                  setPrintState({ order: created, mode: 'bill' });
+                }
+              }}
+            />
           )}
 
           {tab === 'kitchen' && (

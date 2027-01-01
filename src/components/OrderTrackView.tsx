@@ -812,12 +812,14 @@ export function OrderTrackView({
                   <span className="font-mono tabular-nums">−{formatNpr(order.loyaltyDiscountNpr ?? 0)}</span>
                 </div>
               )}
-              <div className="flex justify-between text-[#6B584B]">
-                <span>{t('deliveryCharge', lang)}</span>
-                <span className="font-mono tabular-nums">
-                  {order.deliveryChargeNpr === 0 ? t('free', lang) : formatNpr(order.deliveryChargeNpr)}
-                </span>
-              </div>
+              {order.deliveryChargeNpr > 0 && (
+                <div className="flex justify-between text-[#6B584B]">
+                  <span>{t('deliveryCharge', lang)}</span>
+                  <span className="font-mono tabular-nums">
+                    {formatNpr(order.deliveryChargeNpr)}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between pt-2 border-t border-[#E6DEC8] font-semibold text-base text-[#231710]">
                 <span>{t('grandTotal', lang)}</span>
                 <span className="font-mono tabular-nums">{formatNpr(order.grandTotalNpr)}</span>

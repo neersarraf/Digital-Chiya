@@ -16,13 +16,14 @@ import {
 } from 'lucide-react';
 import type {
   CodSettlementRecord,
+  DailyCashSummary,
   OrderRecord,
   RiderCodSummary,
   TeaSubscriptionRecord,
 } from '../../types';
 import { formatNpr, type OrderStatus } from '../../utils/pricing';
 import { apiRequest } from '../../lib/api';
-import { playKitchenChime, requestNotificationPermission } from '../../hooks/useLiveEvents';
+import { playOrderRingAlarm, requestNotificationPermission } from '../../hooks/useLiveEvents';
 
 function formatWhatsAppPhone(phone: string): string {
   const digits = phone.replace(/\D/g, '');
@@ -95,7 +96,7 @@ export function AdminKitchenQueuePanel({
             type="button"
             onClick={() => {
               onToggleSound();
-              if (!soundEnabled) playKitchenChime();
+              if (!soundEnabled) playOrderRingAlarm();
             }}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 border ${
               soundEnabled
@@ -255,6 +256,7 @@ export function AdminKitchenQueuePanel({
 }
 
 export function AdminCodSettlementPanel({ refreshSignal }: { refreshSignal: number }) {
+  const [todaySummary, setTodaySummary] = useState<DailyCashSummary | null>(null);
   const [riders, setRiders] = useState<RiderCodSummary[]>([]);
   const [settlements, setSettlements] = useState<CodSettlementRecord[]>([]);
   const [selectedRiderId, setSelectedRiderId] = useState<number>(0);
@@ -263,16 +265,19 @@ export function AdminCodSettlementPanel({ refreshSignal }: { refreshSignal: numb
   const [notes, setNotes] = useState('');
   const [msg, setMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [settlingRiderId, setSettlingRiderId] = useState<number | null>(null);
 
   const loadData = useCallback(async () => {
     setLoading(true);
     try {
       const res = await apiRequest<{
+        todaySummary?: DailyCashSummary;
         riders?: RiderCodSummary[];
         summaries?: RiderCodSummary[];
         settlements?: CodSettlementRecord[];
       }>('/api/admin/cod-settlements', { requireToken: true });
       const list = res.riders ?? res.summaries ?? [];
+      setTodaySummary(res.todaySummary ?? null);
       setRiders(list);
       setSettlements(res.settlements ?? []);
       if (list.length > 0) {
@@ -312,15 +317,91 @@ export function AdminCodSettlementPanel({ refreshSignal }: { refreshSignal: numb
     }
   };
 
+  const handleQuickSettleRider = async (r: RiderCodSummary) => {
+    if (r.unsettledBalanceNpr <= 0) return;
+    setSettlingRiderId(r.riderId);
+    setMsg(null);
+    try {
+      await apiRequest('/api/admin/cod-settlements', {
+        method: 'POST',
+        requireToken: true,
+        body: JSON.stringify({
+          deliveryPersonnelId: r.riderId,
+          amountNpr: r.unsettledBalanceNpr,
+          ordersCount: r.todayCodOrders || r.deliveredCodOrders || 0,
+          notes: `Full COD cash handover (${todaySummary?.dateLabel || 'Today'})`,
+        }),
+      });
+      setMsg(`Settled ${formatNpr(r.unsettledBalanceNpr)} from ${r.riderName}.`);
+      await loadData();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Unable to settle rider balance.');
+    } finally {
+      setSettlingRiderId(null);
+    }
+  };
+
   const totalCollected = riders.reduce((s, r) => s + r.totalCollectedNpr, 0);
   const totalSettled = riders.reduce((s, r) => s + r.totalSettledNpr, 0);
   const totalUnsettled = riders.reduce((s, r) => s + r.unsettledBalanceNpr, 0);
 
   return (
     <div className="space-y-6">
+      {/* Today's Shop Day-End Cash & Online Hisab */}
+      {todaySummary && (
+        <div className="bg-white rounded-xl border border-[#E6DEC8] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F0E9DC] pb-3">
+            <div>
+              <h2 className="font-sans text-base font-semibold text-[#231710]">
+                Today&rsquo;s Shop Closing Hisab ({todaySummary.dateLabel})
+              </h2>
+              <p className="text-xs text-[#6B584B]">
+                {todaySummary.totalOrdersCount} orders · {todaySummary.totalCupsSold} items sold today
+              </p>
+            </div>
+            <span className="font-mono tabular-nums text-lg font-bold text-[#231710]">
+              Total Sales: {formatNpr(todaySummary.totalSalesNpr)}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+            <div className="rounded-lg bg-[#EAF4EE] border border-[#CBE0D1] p-3.5">
+              <p className="text-[11px] font-medium text-[#2D5A3D]">Cash in Shop Drawer</p>
+              <p className="font-mono tabular-nums text-xl font-bold text-[#2D5A3D] mt-1">
+                {formatNpr(todaySummary.cashInShopDrawerNpr)}
+              </p>
+              <p className="text-[11px] text-[#4A6B56] mt-0.5">
+                Counter {formatNpr(todaySummary.counterCashNpr)} + Rider Submitted {formatNpr(todaySummary.riderCodSettledTodayNpr)}
+              </p>
+            </div>
+            <div className="rounded-lg bg-[#FAF8F4] border border-[#E6DEC8] p-3.5">
+              <p className="text-[11px] font-medium text-[#6B584B]">Online / QR Received</p>
+              <p className="font-mono tabular-nums text-xl font-bold text-[#231710] mt-1">
+                {formatNpr(todaySummary.digitalPaidNpr)}
+              </p>
+              <p className="text-[11px] text-[#6B584B] mt-0.5">Fonepay, eSewa, Khalti & Bank</p>
+            </div>
+            <div className="rounded-lg bg-[#FAF8F4] border border-[#E6DEC8] p-3.5">
+              <p className="text-[11px] font-medium text-[#6B584B]">Rider COD Collected Today</p>
+              <p className="font-mono tabular-nums text-xl font-bold text-[#231710] mt-1">
+                {formatNpr(todaySummary.riderCodCollectedTodayNpr)}
+              </p>
+              <p className="text-[11px] text-[#6B584B] mt-0.5">Delivered COD orders today</p>
+            </div>
+            <div className="rounded-lg bg-[#FDF2F0] border border-[#E6BDB7] p-3.5">
+              <p className="text-[11px] font-medium text-[#9E3A2F]">Pending with Riders (Today)</p>
+              <p className="font-mono tabular-nums text-xl font-bold text-[#9E3A2F] mt-1">
+                {formatNpr(todaySummary.riderCodPendingTodayNpr)}
+              </p>
+              <p className="text-[11px] text-[#9E3A2F] mt-0.5">Yet to submit to shop counter</p>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-white rounded-xl border border-[#E6DEC8] p-4">
-          <p className="text-xs text-[#6B584B]">Total Delivered COD Cash</p>
+          <p className="text-xs text-[#6B584B]">All-Time Delivered COD Cash</p>
           <p className="font-mono tabular-nums text-2xl font-semibold text-[#231710] mt-1">
             {formatNpr(totalCollected)}
           </p>
@@ -332,7 +413,7 @@ export function AdminCodSettlementPanel({ refreshSignal }: { refreshSignal: numb
           </p>
         </div>
         <div className="bg-white rounded-xl border border-[#E6DEC8] p-4">
-          <p className="text-xs text-[#6B584B]">Pending Cash with Riders</p>
+          <p className="text-xs text-[#6B584B]">Total Pending Cash with Riders</p>
           <p className="font-mono tabular-nums text-2xl font-semibold text-[#9E3A2F] mt-1">
             {formatNpr(totalUnsettled)}
           </p>
@@ -421,10 +502,11 @@ export function AdminCodSettlementPanel({ refreshSignal }: { refreshSignal: numb
               <thead>
                 <tr className="border-b border-[#EFE8DC] text-left text-xs text-[#6B584B]">
                   <th className="py-2.5 px-5">Rider</th>
-                  <th className="py-2.5 px-4 text-right">COD Orders</th>
-                  <th className="py-2.5 px-4 text-right">Collected</th>
+                  <th className="py-2.5 px-4 text-right">Today COD</th>
+                  <th className="py-2.5 px-4 text-right">All-Time Collected</th>
                   <th className="py-2.5 px-4 text-right">Settled</th>
-                  <th className="py-2.5 px-5 text-right">Unsettled Balance</th>
+                  <th className="py-2.5 px-4 text-right">Pending Balance</th>
+                  <th className="py-2.5 px-5 text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#F4EFE6]">
@@ -434,13 +516,30 @@ export function AdminCodSettlementPanel({ refreshSignal }: { refreshSignal: numb
                       <p className="font-medium text-[#231710]">{r.riderName}</p>
                       <p className="text-xs text-[#6B584B]">{r.riderPhone}</p>
                     </td>
-                    <td className="py-2.5 px-4 text-right font-mono tabular-nums">{r.deliveredCodOrders}</td>
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums text-xs">
+                      {formatNpr(r.todayCollectedNpr ?? 0)}
+                      <span className="block text-[11px] text-[#6B584B]">{r.todayCodOrders ?? 0} orders</span>
+                    </td>
                     <td className="py-2.5 px-4 text-right font-mono tabular-nums">{formatNpr(r.totalCollectedNpr)}</td>
                     <td className="py-2.5 px-4 text-right font-mono tabular-nums text-[#2D5A3D]">
                       {formatNpr(r.totalSettledNpr)}
                     </td>
-                    <td className="py-2.5 px-5 text-right font-mono tabular-nums font-semibold text-[#9E3A2F]">
+                    <td className="py-2.5 px-4 text-right font-mono tabular-nums font-semibold text-[#9E3A2F]">
                       {formatNpr(r.unsettledBalanceNpr)}
+                    </td>
+                    <td className="py-2.5 px-5 text-right">
+                      {r.unsettledBalanceNpr > 0 ? (
+                        <button
+                          type="button"
+                          disabled={settlingRiderId === r.riderId}
+                          onClick={() => handleQuickSettleRider(r)}
+                          className="px-3 py-1.5 rounded-lg bg-[#2D5A3D] hover:bg-[#234730] text-white text-xs font-semibold disabled:opacity-50 whitespace-nowrap"
+                        >
+                          {settlingRiderId === r.riderId ? 'Saving...' : 'Settle Full'}
+                        </button>
+                      ) : (
+                        <span className="text-xs text-[#2D5A3D] font-medium">Clear</span>
+                      )}
                     </td>
                   </tr>
                 ))}

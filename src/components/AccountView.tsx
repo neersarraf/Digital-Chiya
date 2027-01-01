@@ -1082,7 +1082,7 @@ export function AccountView({
               minLength={4}
               value={reviewComment}
               onChange={(e) => setReviewComment(e.target.value)}
-              placeholder="How was the aroma, warmth, and Birgunj delivery speed?"
+              placeholder="Share your feedback..."
               className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#D8CCB8] bg-[#FAF8F4]"
             />
           </div>

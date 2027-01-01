@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
-import { and, asc, desc, eq, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, or, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   codSettlements,
@@ -46,6 +46,7 @@ import {
   type PaymentStatus,
 } from '../utils/pricing.ts';
 import { isSafeUpdateDownloadUrl, normalizeVersionString } from '../utils/appUpdate.ts';
+import { computeDailyCashSummary, computeQuickOrderTotals } from '../utils/shopOps.ts';
 
 export const adminRouter = Router();
 
@@ -218,6 +219,336 @@ adminRouter.get('/orders', async (req, res) => {
   } catch (error) {
     console.error('Admin orders error:', error);
     res.status(500).json({ error: 'Unable to load orders.' });
+  }
+});
+
+// POST /api/admin/orders/quick - Fast Walk-in Counter or Phone/WhatsApp Order Entry
+adminRouter.post('/orders/quick', async (req: AuthRequest, res) => {
+  try {
+    await ensureSeeded();
+    const b = req.body || {};
+    const orderType = b.orderType === 'PHONE_DELIVERY' ? 'PHONE_DELIVERY' : 'COUNTER';
+    const rawItems = Array.isArray(b.items) ? b.items : [];
+    if (rawItems.length === 0) {
+      res.status(400).json({ error: 'Add at least one menu item to place an order.' });
+      return;
+    }
+
+    const customerName =
+      String(b.customerName || '').trim().slice(0, 80) ||
+      (orderType === 'COUNTER' ? 'Walk-in Customer' : '');
+    const rawPhone = String(b.customerPhone || '').trim().slice(0, 20);
+    if (orderType === 'PHONE_DELIVERY') {
+      if (!customerName) {
+        res.status(400).json({ error: 'Customer name is required for phone delivery orders.' });
+        return;
+      }
+      if (!isValidNepalMobile(rawPhone)) {
+        res.status(400).json({ error: 'Enter a valid 10-digit Nepal mobile number for delivery.' });
+        return;
+      }
+    } else if (rawPhone && rawPhone.toLowerCase() !== 'counter' && !isValidNepalMobile(rawPhone)) {
+      res.status(400).json({ error: 'Enter a valid 10-digit Nepal mobile number or leave blank for walk-in.' });
+      return;
+    }
+    const customerPhone = rawPhone || 'Counter';
+
+    const allowedMethods = ['COD', 'FONEPAY_QR', 'ESEWA', 'KHALTI', 'BANK_TRANSFER'] as const;
+    const paymentMethod = allowedMethods.includes(b.paymentMethod) ? b.paymentMethod : 'COD';
+    const markPaid = Boolean(b.markPaid);
+    const allowedInitialStatuses: OrderStatus[] = ['ORDER_CONFIRMED', 'PREPARING', 'DELIVERED'];
+    const initialStatus: OrderStatus = allowedInitialStatuses.includes(b.initialStatus)
+      ? b.initialStatus
+      : orderType === 'COUNTER'
+        ? 'DELIVERED'
+        : 'ORDER_CONFIRMED';
+
+    const paymentStatus: PaymentStatus = markPaid
+      ? 'PAID'
+      : paymentMethod === 'COD'
+        ? 'CASH_ON_DELIVERY'
+        : 'PENDING';
+
+    // Resolve delivery zone
+    const allZones = await db.select().from(deliveryZones).orderBy(asc(deliveryZones.id));
+    if (allZones.length === 0) {
+      res.status(400).json({ error: 'No delivery zone configured.' });
+      return;
+    }
+    const requestedZoneId = Number(b.deliveryZoneId || 0);
+    const zone =
+      (requestedZoneId > 0 ? allZones.find((z) => z.id === requestedZoneId) : null) ||
+      allZones.find((z) => z.isActive) ||
+      allZones[0];
+
+    const deliveryAddress =
+      orderType === 'COUNTER'
+        ? 'Shop Counter (Walk-in)'
+        : String(b.deliveryAddress || '').trim().slice(0, 220);
+    if (orderType === 'PHONE_DELIVERY' && !deliveryAddress) {
+      res.status(400).json({ error: 'Delivery address is required for phone delivery orders.' });
+      return;
+    }
+    const areaTole =
+      orderType === 'COUNTER'
+        ? 'Shop Counter'
+        : String(b.areaTole || zone.name).trim().slice(0, 120);
+    const landmark = String(b.landmark || '').trim().slice(0, 120);
+    const notePrefix = orderType === 'COUNTER' ? '[Counter Order]' : '[Phone Order]';
+    const rawNote = String(b.deliveryInstructions || '').trim().slice(0, 200);
+    const deliveryInstructions = rawNote ? `${notePrefix} ${rawNote}` : notePrefix;
+
+    // Optional rider assignment (only for delivery orders)
+    const riderId =
+      orderType === 'PHONE_DELIVERY' && Number(b.deliveryPersonnelId) > 0
+        ? Number(b.deliveryPersonnelId)
+        : null;
+    let assignedRider: { id: number; userId: number; fullName: string; phone: string } | null = null;
+    if (riderId) {
+      const [foundRider] = await db
+        .select({
+          id: deliveryPersonnel.id,
+          userId: deliveryPersonnel.userId,
+          fullName: users.fullName,
+          phone: deliveryPersonnel.phone,
+        })
+        .from(deliveryPersonnel)
+        .innerJoin(users, eq(deliveryPersonnel.userId, users.id))
+        .where(eq(deliveryPersonnel.id, riderId));
+      if (!foundRider) {
+        res.status(400).json({ error: 'Selected delivery rider was not found.' });
+        return;
+      }
+      assignedRider = foundRider;
+    }
+
+    // Lookup products & variants server-side (never trust client unit prices)
+    const productIds: number[] = Array.from(
+      new Set(
+        rawItems
+          .map((it: { productId?: unknown }) => Number(it.productId))
+          .filter((id: number) => Number.isInteger(id) && id > 0),
+      ),
+    );
+    if (productIds.length === 0) {
+      res.status(400).json({ error: 'Select valid menu items.' });
+      return;
+    }
+
+    const [dbProducts, dbCategories, dbVariants] = await Promise.all([
+      db.select().from(products).where(inArray(products.id, productIds)),
+      db.select().from(productCategories),
+      db.select().from(productVariants).where(inArray(productVariants.productId, productIds)),
+    ]);
+    const productMap = new Map(dbProducts.map((p) => [p.id, p]));
+    const categoryMap = new Map(dbCategories.map((c) => [c.id, c]));
+    const variantMap = new Map(dbVariants.map((v) => [v.id, v]));
+
+    const builtItems: Array<{
+      productId: number;
+      historicalProductName: string;
+      historicalCategoryName: string;
+      historicalVariantLabel: string;
+      historicalUnitPriceNpr: number;
+      customizationsSummary: string;
+      customizationsJson: string;
+      quantity: number;
+      lineTotalNpr: number;
+    }> = [];
+
+    for (const raw of rawItems) {
+      const pid = Number(raw.productId);
+      const prod = productMap.get(pid);
+      if (!prod) continue;
+      const qty = Math.max(1, Math.min(200, Math.round(Number(raw.quantity) || 1)));
+      const reqVarId = Number(raw.variantId || 0);
+      let chosenVariant = reqVarId > 0 ? variantMap.get(reqVarId) : undefined;
+      if (chosenVariant && chosenVariant.productId !== prod.id) {
+        chosenVariant = undefined;
+      }
+      if (!chosenVariant) {
+        const prodVars = dbVariants.filter((v) => v.productId === prod.id);
+        chosenVariant = prodVars.find((v) => v.isDefault) || prodVars[0];
+      }
+
+      const unitPriceNpr = prod.basePriceNpr + (chosenVariant?.priceDeltaNpr || 0);
+      const customNote = String(raw.note || '').trim().slice(0, 80);
+      builtItems.push({
+        productId: prod.id,
+        historicalProductName: prod.name,
+        historicalCategoryName: categoryMap.get(prod.categoryId)?.name || 'Tea',
+        historicalVariantLabel: chosenVariant?.label || 'Regular',
+        historicalUnitPriceNpr: unitPriceNpr,
+        customizationsSummary: customNote,
+        customizationsJson: '[]',
+        quantity: qty,
+        lineTotalNpr: unitPriceNpr * qty,
+      });
+    }
+
+    if (builtItems.length === 0) {
+      res.status(400).json({ error: 'No valid menu items found for this order.' });
+      return;
+    }
+
+    const rawDeliveryFee =
+      orderType === 'COUNTER'
+        ? 0
+        : b.deliveryChargeNpr !== undefined && b.deliveryChargeNpr !== ''
+          ? Number(b.deliveryChargeNpr)
+          : zone.deliveryChargeNpr;
+    const rawDiscount = Number(b.discountNpr || 0);
+
+    const totals = computeQuickOrderTotals(
+      builtItems.map((i) => ({ unitPriceNpr: i.historicalUnitPriceNpr, quantity: i.quantity })),
+      rawDiscount,
+      rawDeliveryFee,
+    );
+
+    const result = await db.transaction(async (tx) => {
+      const [{ maxId }] = await tx
+        .select({ maxId: sql<number>`COALESCE(MAX(${orders.id}), 0)::int` })
+        .from(orders);
+
+      let orderNumber = formatOrderNumber(new Date(), maxId + 1);
+      const existingConflict = await tx
+        .select({ id: orders.id })
+        .from(orders)
+        .where(eq(orders.orderNumber, orderNumber));
+      if (existingConflict.length > 0) {
+        orderNumber = `${orderNumber}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      }
+
+      const [createdOrder] = await tx
+        .insert(orders)
+        .values({
+          orderNumber,
+          userId: null,
+          isGuest: true,
+          customerName,
+          customerPhone,
+          altPhone: '',
+          deliveryZoneId: zone.id,
+          deliveryAddress,
+          areaTole,
+          landmark,
+          mapLink: '',
+          deliveryInstructions,
+          subtotalNpr: totals.subtotalNpr,
+          discountNpr: totals.discountNpr,
+          bulkDiscountNpr: 0,
+          loyaltyPointsRedeemed: 0,
+          loyaltyDiscountNpr: 0,
+          deliveryChargeNpr: totals.deliveryChargeNpr,
+          grandTotalNpr: totals.grandTotalNpr,
+          couponCode: null,
+          status: initialStatus,
+          paymentMethod,
+          paymentStatus,
+          estimatedDeliveryMinutes: orderType === 'COUNTER' ? 5 : zone.estimatedMinutes,
+          isScheduled: false,
+          scheduledFor: null,
+        })
+        .returning();
+
+      const insertedItems = await tx
+        .insert(orderItems)
+        .values(
+          builtItems.map((it) => ({
+            orderId: createdOrder.id,
+            ...it,
+          })),
+        )
+        .returning();
+
+      const txRef = generateTransactionRef(orderNumber, paymentMethod);
+      const [createdPayment] = await tx
+        .insert(payments)
+        .values({
+          orderId: createdOrder.id,
+          method: paymentMethod,
+          status: paymentStatus,
+          amountNpr: totals.grandTotalNpr,
+          transactionRef: txRef,
+          verifiedAt: paymentStatus === 'PAID' ? new Date() : null,
+        })
+        .returning();
+
+      if (assignedRider) {
+        const assignmentStatus = initialStatus === 'DELIVERED' ? 'DELIVERED' : 'ASSIGNED';
+        await tx.insert(deliveryAssignments).values({
+          orderId: createdOrder.id,
+          deliveryPersonnelId: assignedRider.id,
+          assignedByUserId: req.authUser!.id,
+          status: assignmentStatus,
+          deliveredAt: initialStatus === 'DELIVERED' ? new Date() : null,
+        });
+        if (initialStatus === 'DELIVERED') {
+          await tx
+            .update(deliveryPersonnel)
+            .set({ totalDeliveries: sql`${deliveryPersonnel.totalDeliveries} + 1` })
+            .where(eq(deliveryPersonnel.id, assignedRider.id));
+        }
+        await tx.insert(notifications).values({
+          userId: assignedRider.userId,
+          audience: 'DELIVERY',
+          orderId: createdOrder.id,
+          channel: 'IN_APP',
+          title: `Phone Order Assigned: ${orderNumber}`,
+          message: `Deliver to ${customerName} (${areaTole}). Call ${customerPhone}.`,
+        });
+      }
+
+      const totalBeverageCups = builtItems
+        .filter((it) => !it.historicalCategoryName.toLowerCase().includes('snack'))
+        .reduce((sum, it) => sum + it.quantity, 0);
+      const totalKulhads = builtItems
+        .filter(
+          (it) =>
+            it.historicalProductName.toLowerCase().includes('matka') ||
+            it.customizationsSummary.toLowerCase().includes('kulhad'),
+        )
+        .reduce((sum, it) => sum + it.quantity, 0);
+
+      await consumeInventoryForOrder(tx, {
+        orderId: createdOrder.id,
+        orderNumber,
+        totalBeverageCups,
+        totalKulhads,
+      });
+
+      return { createdOrder, insertedItems, createdPayment };
+    });
+
+    const channels = ['admin'];
+    if (assignedRider) {
+      channels.push(`delivery:${assignedRider.id}`, 'delivery:all');
+    }
+    emitRealtimeEvent(channels, {
+      type: 'order:updated',
+      orderNumber: result.createdOrder.orderNumber,
+      status: result.createdOrder.status,
+    });
+
+    res.status(201).json({
+      order: {
+        ...result.createdOrder,
+        zoneName: zone.name,
+        items: result.insertedItems,
+        payment: result.createdPayment,
+        assignment: assignedRider
+          ? {
+              deliveryPersonnelId: assignedRider.id,
+              riderName: assignedRider.fullName,
+              riderPhone: assignedRider.phone,
+              status: initialStatus === 'DELIVERED' ? 'DELIVERED' : 'ASSIGNED',
+            }
+          : null,
+      },
+    });
+  } catch (error) {
+    console.error('Quick shop order error:', error);
+    res.status(500).json({ error: 'Failed to create quick shop order.' });
   }
 });
 
@@ -1456,7 +1787,7 @@ adminRouter.put('/settings', async (req, res) => {
 // ======================== RIDER COD CASH SETTLEMENTS ========================
 adminRouter.get('/cod-settlements', async (_req, res) => {
   try {
-    const [riders, assignments, allOrders, allSettlements] = await Promise.all([
+    const [riders, assignments, allOrders, allItems, allSettlements] = await Promise.all([
       db
         .select({
           id: deliveryPersonnel.id,
@@ -1468,11 +1799,36 @@ adminRouter.get('/cod-settlements', async (_req, res) => {
         .innerJoin(users, eq(deliveryPersonnel.userId, users.id)),
       db.select().from(deliveryAssignments),
       db.select().from(orders),
+      db.select().from(orderItems),
       db.select().from(codSettlements).orderBy(desc(codSettlements.settledAt)),
     ]);
 
     const orderMap = new Map(allOrders.map((o) => [o.id, o]));
+    const assignmentByOrderId = new Map(assignments.map((a) => [a.orderId, a.deliveryPersonnelId]));
+    const itemQtyByOrderId = new Map<number, number>();
+    for (const it of allItems) {
+      itemQtyByOrderId.set(it.orderId, (itemQtyByOrderId.get(it.orderId) || 0) + it.quantity);
+    }
     const riderNameMap = new Map(riders.map((r) => [r.id, r.fullName]));
+
+    const { summary: todaySummary, perRiderToday } = computeDailyCashSummary(
+      allOrders.map((o) => ({
+        id: o.id,
+        status: o.status,
+        paymentMethod: o.paymentMethod,
+        paymentStatus: o.paymentStatus,
+        grandTotalNpr: o.grandTotalNpr,
+        createdAt: o.createdAt,
+        assignedRiderId: assignmentByOrderId.get(o.id) ?? null,
+        itemCount: itemQtyByOrderId.get(o.id) || 0,
+      })),
+      allSettlements.map((s) => ({
+        deliveryPersonnelId: s.deliveryPersonnelId,
+        amountNpr: s.amountNpr,
+        settledAt: s.settledAt,
+      })),
+      riders.map((r) => r.id),
+    );
 
     const summaries = riders.map((r) => {
       const riderAssignments = assignments.filter((a) => a.deliveryPersonnelId === r.id);
@@ -1488,6 +1844,7 @@ adminRouter.get('/cod-settlements', async (_req, res) => {
       const totalSettledNpr = allSettlements
         .filter((s) => s.deliveryPersonnelId === r.id)
         .reduce((sum, s) => sum + s.amountNpr, 0);
+      const todayStats = perRiderToday.get(r.id);
 
       return {
         riderId: r.id,
@@ -1498,10 +1855,15 @@ adminRouter.get('/cod-settlements', async (_req, res) => {
         totalCollectedNpr,
         totalSettledNpr,
         unsettledBalanceNpr: Math.max(0, totalCollectedNpr - totalSettledNpr),
+        todayCodOrders: todayStats?.todayCodOrders ?? 0,
+        todayCollectedNpr: todayStats?.todayCollectedNpr ?? 0,
+        todaySettledNpr: todayStats?.todaySettledNpr ?? 0,
+        todayUnsettledNpr: todayStats?.todayUnsettledNpr ?? 0,
       };
     });
 
     res.json({
+      todaySummary,
       riders: summaries,
       summaries,
       settlements: allSettlements.slice(0, 60).map((s) => ({

@@ -159,6 +159,49 @@ export function playKitchenChime(): void {
   }
 }
 
+/**
+ * Louder shop-counter ring bell (3-tone brass bell pattern) so busy tea makers never miss an incoming online order.
+ */
+export function playOrderRingAlarm(): void {
+  try {
+    const AudioCtx =
+      window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+
+    const ringNote = (freq: number, start: number, duration: number, peak = 0.32) => {
+      const osc = ctx.createOscillator();
+      const overtone = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      overtone.type = 'sine';
+      osc.frequency.setValueAtTime(freq, start);
+      overtone.frequency.setValueAtTime(freq * 2, start);
+      gain.gain.setValueAtTime(0.001, start);
+      gain.gain.exponentialRampToValueAtTime(peak, start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, start + duration);
+      osc.connect(gain);
+      overtone.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      overtone.start(start);
+      osc.stop(start + duration);
+      overtone.stop(start + duration);
+    };
+
+    ringNote(1046.5, now, 0.28, 0.34);
+    ringNote(1318.5, now + 0.18, 0.28, 0.34);
+    ringNote(1567.98, now + 0.36, 0.55, 0.38);
+
+    setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 1100);
+  } catch {
+    // Audio playback blocked before user gesture
+  }
+}
+
 export async function requestNotificationPermission(): Promise<NotificationPermission | 'unsupported'> {
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return 'unsupported';
