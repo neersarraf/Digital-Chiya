@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { onAuthStateChanged } from 'firebase/auth';
 import { Menu, MessageCircle, RefreshCw, ShoppingBag, X } from 'lucide-react';
 import type {
+  AppliedCoupon,
   AppView,
   AuthUser,
   CartItem,
@@ -14,6 +15,7 @@ import type {
 } from './types';
 import { apiRequest } from './lib/api';
 import { auth } from './lib/firebase';
+import { calculateUnitPriceNpr } from './utils/pricing';
 import { t } from './utils/i18n';
 import { SiyaChiyaLogo } from './components/Logo';
 import { HomeView } from './components/HomeView';
@@ -74,11 +76,7 @@ export default function App() {
   });
   const [cartOpen, setCartOpen] = useState(false);
   const [selectedZoneId, setSelectedZoneId] = useState<number | null>(null);
-  const [appliedCoupon, setAppliedCoupon] = useState<{
-    code: string;
-    discountNpr: number;
-    description: string;
-  } | null>(null);
+  const [appliedCoupon, setAppliedCoupon] = useState<AppliedCoupon | null>(null);
 
   // Customization modal state
   const [customizingProduct, setCustomizingProduct] = useState<Product | null>(null);
@@ -117,13 +115,13 @@ export default function App() {
       setLoadError(null);
       const data = await apiRequest<StorefrontData>('/api/storefront');
       setStorefront(data);
-      if (!selectedZoneId && data.deliveryZones.length > 0) {
-        setSelectedZoneId(data.deliveryZones[0].id);
+      if (data.deliveryZones.length > 0) {
+        setSelectedZoneId((prev) => prev ?? data.deliveryZones[0].id);
       }
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to connect to Siya Chiya server.');
     }
-  }, [selectedZoneId]);
+  }, []);
 
   const refreshAuthMe = useCallback(async () => {
     try {
@@ -148,12 +146,14 @@ export default function App() {
 
   useEffect(() => {
     loadStorefront();
+  }, [loadStorefront]);
+
+  useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const trackParam = params.get('track');
-    if (trackParam) {
+    if (params.get('track')) {
       setView('track');
     }
-  }, [loadStorefront]);
+  }, []);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (fbUser) => {
@@ -246,25 +246,94 @@ export default function App() {
       const prod = storefront.products.find((p) => p.id === item.productId && p.isAvailable);
       if (!prod) continue;
       const variant =
-        prod.variants.find((v) => v.label === item.historicalVariantLabel) || prod.variants[0] || null;
-      restored.push({
-        cartKey: `${prod.id}-${variant?.id ?? 0}-reorder`,
-        productId: prod.id,
-        productName: prod.name,
-        productImage: prod.imageUrl,
-        variantId: variant?.id ?? null,
-        variantLabel: variant?.label ?? 'Regular',
-        customizationIds: [],
-        customizationsSummary: item.customizationsSummary,
-        unitPriceNpr: prod.basePriceNpr + (variant?.priceDeltaNpr ?? 0),
-        quantity: item.quantity,
-      });
+        prod.variants.find((v) => v.label === item.historicalVariantLabel && v.isAvailable) ||
+        prod.variants.find((v) => v.isAvailable) ||
+        prod.variants[0] ||
+        null;
+
+      // Match original customizations back to live storefront customization IDs so pricing & kitchen tickets match
+      const matchedCustoms: typeof storefront.customizations = [];
+      if (item.customizationsJson) {
+        try {
+          const parsed = JSON.parse(item.customizationsJson) as Array<{
+            id?: number;
+            groupName?: string;
+            optionLabel?: string;
+          }>;
+          if (Array.isArray(parsed)) {
+            for (const saved of parsed) {
+              const live = storefront.customizations.find(
+                (c) =>
+                  c.isAvailable &&
+                  (c.productId === null || c.productId === prod.id) &&
+                  ((typeof saved.id === 'number' && c.id === saved.id) ||
+                    (saved.groupName &&
+                      saved.optionLabel &&
+                      c.groupName.toLowerCase() === saved.groupName.toLowerCase() &&
+                      c.optionLabel.toLowerCase() === saved.optionLabel.toLowerCase())),
+              );
+              if (live && !matchedCustoms.some((m) => m.id === live.id)) {
+                matchedCustoms.push(live);
+              }
+            }
+          }
+        } catch {
+          // ignore malformed historical JSON
+        }
+      }
+
+      const matchedIds = matchedCustoms.map((c) => c.id).sort((a, b) => a - b);
+      const unitPriceNpr = calculateUnitPriceNpr(
+        prod.basePriceNpr,
+        variant?.priceDeltaNpr ?? 0,
+        matchedCustoms,
+      );
+      const cartKey = `${prod.id}-${variant?.id ?? 0}-${matchedIds.join(',') || 'plain'}`;
+
+      const existing = restored.find((r) => r.cartKey === cartKey);
+      if (existing) {
+        existing.quantity += item.quantity;
+      } else {
+        restored.push({
+          cartKey,
+          productId: prod.id,
+          productName: prod.name,
+          productImage: prod.imageUrl,
+          variantId: variant?.id ?? null,
+          variantLabel: variant?.label ?? 'Regular',
+          customizationIds: matchedIds,
+          customizationsSummary:
+            matchedCustoms.length > 0
+              ? matchedCustoms.map((c) => c.optionLabel).join(', ')
+              : '',
+          unitPriceNpr,
+          quantity: item.quantity,
+        });
+      }
     }
     if (restored.length > 0) {
       setCart(restored);
       setCartOpen(true);
     }
   };
+
+  const handleOrderSynced = useCallback((synced: OrderRecord) => {
+    setTrackedOrder(synced);
+    setRecentOrders((prev) => {
+      if (!prev.some((r) => r.orderNumber === synced.orderNumber)) {
+        return prev;
+      }
+      const next = upsertRecentOrderList(prev, {
+        orderNumber: synced.orderNumber,
+        customerPhone: synced.customerPhone,
+        grandTotalNpr: synced.grandTotalNpr,
+        status: synced.status,
+        placedAt: synced.createdAt || new Date().toISOString(),
+      });
+      saveRecentOrdersToStorage(next);
+      return next;
+    });
+  }, []);
 
   const navigate = (nextView: AppView, catSlug?: string) => {
     if (catSlug !== undefined) setMenuCategorySlug(catSlug);
@@ -443,7 +512,7 @@ export default function App() {
           </div>
         ) : !storefront ? (
           <div className="max-w-7xl mx-auto px-4 py-20 text-center text-sm text-[#6B584B]">
-            Brewing your Siya Chiya menu...
+            Loading menu...
           </div>
         ) : (
           <>
@@ -527,7 +596,9 @@ export default function App() {
                 settings={storefront.settings}
                 recentOrders={recentOrders}
                 quickLookupTarget={quickLookupTarget}
+                user={user}
                 lang={lang}
+                onOrderSynced={handleOrderSynced}
                 onOrderCancelled={() => {
                   if (user) refreshAuthMe();
                 }}
@@ -597,7 +668,7 @@ export default function App() {
               <span className="font-serif text-lg font-semibold text-white">Siya Chiya</span>
             </div>
             <p className="text-xs text-[#C2B4A5] leading-relaxed">
-              Every Sip, A Little Happiness. Freshly brewed Nepali tea & bakery snacks delivered across Birgunj, Parsa, Nepal.
+              Tea, coffee, and bakery snacks delivered in Birgunj, Parsa, Nepal.
             </p>
             <div className="inline-flex p-0.5 rounded-lg bg-white/10 text-xs">
               <button
@@ -741,6 +812,7 @@ export default function App() {
           onSelectZone={setSelectedZoneId}
           appliedCoupon={appliedCoupon}
           onApplyCoupon={setAppliedCoupon}
+          customerPhone={user?.phone || ''}
           lang={lang}
           onClose={() => setCartOpen(false)}
           onUpdateQty={handleUpdateQty}

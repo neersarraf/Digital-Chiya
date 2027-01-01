@@ -268,18 +268,22 @@ export function AdminCodSettlementPanel({ refreshSignal }: { refreshSignal: numb
     setLoading(true);
     try {
       const res = await apiRequest<{
-        riders: RiderCodSummary[];
-        settlements: CodSettlementRecord[];
+        riders?: RiderCodSummary[];
+        summaries?: RiderCodSummary[];
+        settlements?: CodSettlementRecord[];
       }>('/api/admin/cod-settlements', { requireToken: true });
-      setRiders(res.riders);
-      setSettlements(res.settlements);
-      if (!selectedRiderId && res.riders.length > 0) {
-        setSelectedRiderId(res.riders[0].riderId);
+      const list = res.riders ?? res.summaries ?? [];
+      setRiders(list);
+      setSettlements(res.settlements ?? []);
+      if (list.length > 0) {
+        setSelectedRiderId((prev) => prev || list[0].riderId);
       }
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : 'Unable to load COD settlements.');
     } finally {
       setLoading(false);
     }
-  }, [selectedRiderId]);
+  }, []);
 
   useEffect(() => {
     loadData();
@@ -511,11 +515,12 @@ export function AdminSubscriptionsPanel({
     setBusyId(subId);
     setMsg(null);
     try {
-      const res = await apiRequest<{ orderNumber: string }>(
+      const res = await apiRequest<{ orderNumber?: string; order?: { orderNumber?: string } }>(
         `/api/admin/subscriptions/${subId}/generate-order`,
         { method: 'POST', requireToken: true },
       );
-      setMsg(`Generated live kitchen order ${res.orderNumber} from subscription!`);
+      const generatedNo = res.orderNumber || res.order?.orderNumber || '';
+      setMsg(`Generated live kitchen order ${generatedNo} from subscription!`);
       await loadSubs();
       await onOrderGenerated();
     } catch (err) {
@@ -524,6 +529,12 @@ export function AdminSubscriptionsPanel({
       setBusyId(null);
     }
   };
+
+  // Current Asia/Kathmandu YYYY-MM-DD date to prevent same-day double dispatch clicks
+  const todayKathmandu = (() => {
+    const ktm = new Date(Date.now() + (5 * 60 + 45) * 60 * 1000);
+    return `${ktm.getUTCFullYear()}-${String(ktm.getUTCMonth() + 1).padStart(2, '0')}-${String(ktm.getUTCDate()).padStart(2, '0')}`;
+  })();
 
   return (
     <div className="space-y-4">
@@ -549,38 +560,53 @@ export function AdminSubscriptionsPanel({
           </p>
         ) : (
           <div className="divide-y divide-[#F0E9DC]">
-            {subscriptions.map((sub) => (
-              <div key={sub.id} className="p-4 flex flex-wrap items-center justify-between gap-4">
-                <div className="space-y-0.5">
-                  <p className="text-sm font-semibold text-[#231710]">
-                    {sub.customerName || 'Customer'} · {sub.quantity}× {sub.productName}
-                  </p>
-                  <p className="text-xs text-[#2D5A3D] font-medium">
-                    {sub.cadence} · {sub.deliverySlot} · {sub.status}
-                  </p>
-                  <p className="text-xs text-[#6B584B]">
-                    {sub.deliveryAddress}, {sub.areaTole} ({sub.zoneName}) · {sub.customerPhone}
-                  </p>
-                  {sub.lastOrderGeneratedDate && (
-                    <p className="text-[11px] text-[#8B7564]">
-                      Last dispatched: {sub.lastOrderGeneratedDate}
+            {subscriptions.map((sub) => {
+              const dispatchedToday = sub.lastOrderGeneratedDate === todayKathmandu;
+              return (
+                <div key={sub.id} className="p-4 flex flex-wrap items-center justify-between gap-4">
+                  <div className="space-y-0.5">
+                    <p className="text-sm font-semibold text-[#231710]">
+                      {sub.customerName || 'Customer'} · {sub.quantity}× {sub.productName}
                     </p>
+                    <p className="text-xs text-[#2D5A3D] font-medium">
+                      {sub.cadence} · {sub.deliverySlot} · {sub.status}
+                    </p>
+                    <p className="text-xs text-[#6B584B]">
+                      {sub.deliveryAddress}, {sub.areaTole} ({sub.zoneName}) · {sub.customerPhone}
+                    </p>
+                    {sub.lastOrderGeneratedDate && (
+                      <p className="text-[11px] text-[#8B7564]">
+                        Last dispatched: {sub.lastOrderGeneratedDate}
+                      </p>
+                    )}
+                  </div>
+
+                  {sub.status === 'ACTIVE' && (
+                    <button
+                      type="button"
+                      disabled={busyId === sub.id || dispatchedToday}
+                      onClick={() => handleGenerateOrder(sub.id)}
+                      className={`px-3.5 py-2 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50 ${
+                        dispatchedToday
+                          ? 'bg-[#EAF4EE] text-[#2D5A3D] border border-[#CBE0D1]'
+                          : 'bg-[#2D5A3D] hover:bg-[#234730] text-white'
+                      }`}
+                    >
+                      {dispatchedToday ? (
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5" />
+                      )}
+                      {dispatchedToday
+                        ? 'Dispatched Today'
+                        : busyId === sub.id
+                          ? 'Creating...'
+                          : "Generate Today's Order"}
+                    </button>
                   )}
                 </div>
-
-                {sub.status === 'ACTIVE' && (
-                  <button
-                    type="button"
-                    disabled={busyId === sub.id}
-                    onClick={() => handleGenerateOrder(sub.id)}
-                    className="px-3.5 py-2 rounded-lg bg-[#2D5A3D] hover:bg-[#234730] text-white text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-50"
-                  >
-                    <Play className="w-3.5 h-3.5" />
-                    {busyId === sub.id ? 'Creating...' : "Generate Today's Order"}
-                  </button>
-                )}
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

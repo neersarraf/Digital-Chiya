@@ -95,15 +95,21 @@ export function AccountView({
 
   // Address form
   const [addrLabel, setAddrLabel] = useState('Home');
-  const [addrZoneId, setAddrZoneId] = useState<number>(zones[0]?.id || 1);
+  const [addrZoneId, setAddrZoneId] = useState<number>(zones[0]?.id || 0);
   const [addrTole, setAddrTole] = useState('');
   const [addrFull, setAddrFull] = useState('');
   const [addrLandmark, setAddrLandmark] = useState('');
+  const [addrMsg, setAddrMsg] = useState<string | null>(null);
 
-  // Profile form
+  // Profile & Change Password form
   const [profName, setProfName] = useState(user?.fullName || '');
   const [profPhone, setProfPhone] = useState(user?.phone || '');
   const [profMsg, setProfMsg] = useState<string | null>(null);
+  const [curPw, setCurPw] = useState('');
+  const [nextPw, setNextPw] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+  const [pwMsg, setPwMsg] = useState<{ text: string; isError: boolean } | null>(null);
+  const [pwBusy, setPwBusy] = useState(false);
 
   // Review form
   const [reviewProdId, setReviewProdId] = useState<number>(products[0]?.id || 0);
@@ -116,6 +122,21 @@ export function AccountView({
     setProfPhone(user?.phone || '');
     setSubPhone(user?.phone || '');
   }, [user]);
+
+  useEffect(() => {
+    if (products.length > 0) {
+      const firstAvail = products.find((p) => p.isAvailable) || products[0];
+      setSubProdId((prev) => (prev && products.some((p) => p.id === prev) ? prev : firstAvail.id));
+      setReviewProdId((prev) => (prev && products.some((p) => p.id === prev) ? prev : products[0].id));
+    }
+  }, [products]);
+
+  useEffect(() => {
+    if (zones.length > 0) {
+      setSubZoneId((prev) => (prev && zones.some((z) => z.id === prev) ? prev : zones[0].id));
+      setAddrZoneId((prev) => (prev && zones.some((z) => z.id === prev) ? prev : zones[0].id));
+    }
+  }, [zones]);
 
   useEffect(() => {
     if (!user) return;
@@ -162,15 +183,21 @@ export function AccountView({
   };
 
   const handleUpdateSubscriptionStatus = async (id: number, status: 'ACTIVE' | 'PAUSED' | 'CANCELLED') => {
-    await apiRequest(`/api/subscriptions/${id}`, {
-      method: 'PATCH',
-      requireToken: true,
-      body: JSON.stringify({ status }),
-    });
-    const refreshed = await apiRequest<{ subscriptions: TeaSubscriptionRecord[] }>('/api/subscriptions/my', {
-      requireToken: true,
-    });
-    setSubscriptions(refreshed.subscriptions);
+    setSubMsg(null);
+    try {
+      await apiRequest(`/api/subscriptions/${id}`, {
+        method: 'PATCH',
+        requireToken: true,
+        body: JSON.stringify({ status }),
+      });
+      const refreshed = await apiRequest<{ subscriptions: TeaSubscriptionRecord[] }>('/api/subscriptions/my', {
+        requireToken: true,
+      });
+      setSubscriptions(refreshed.subscriptions);
+      setSubMsg(`Subscription ${status.toLowerCase()}.`);
+    } catch (err) {
+      setSubMsg(err instanceof Error ? err.message : 'Unable to update subscription.');
+    }
   };
 
   const handleGoogleSignIn = async () => {
@@ -234,15 +261,11 @@ export function AccountView({
     setResetNotice(null);
     setBusy(true);
     try {
-      const res = await apiRequest<{ message: string; previewResetCode?: string }>(
-        '/api/auth/forgot-password',
-        { method: 'POST', body: JSON.stringify({ identifier }) },
-      );
-      setResetNotice(
-        res.previewResetCode
-          ? `${res.message} Verification code: ${res.previewResetCode}`
-          : res.message,
-      );
+      const res = await apiRequest<{ message: string }>('/api/auth/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({ identifier }),
+      });
+      setResetNotice(res.message);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Could not request reset.');
     } finally {
@@ -276,13 +299,14 @@ export function AccountView({
 
   const handleAddAddress = async (e: React.FormEvent) => {
     e.preventDefault();
+    setAddrMsg(null);
     try {
       await apiRequest('/api/auth/addresses', {
         method: 'POST',
         requireToken: true,
         body: JSON.stringify({
           label: addrLabel,
-          zoneId: addrZoneId,
+          zoneId: addrZoneId || zones[0]?.id,
           areaTole: addrTole,
           fullAddress: addrFull,
           landmark: addrLandmark,
@@ -292,15 +316,22 @@ export function AccountView({
       setAddrTole('');
       setAddrFull('');
       setAddrLandmark('');
+      setAddrMsg('Address saved.');
       await onAuthChanged();
     } catch (err) {
-      setProfMsg(err instanceof Error ? err.message : 'Failed to save address.');
+      setAddrMsg(err instanceof Error ? err.message : 'Failed to save address.');
     }
   };
 
   const handleDeleteAddress = async (id: number) => {
-    await apiRequest(`/api/auth/addresses/${id}`, { method: 'DELETE', requireToken: true });
-    await onAuthChanged();
+    setAddrMsg(null);
+    try {
+      await apiRequest(`/api/auth/addresses/${id}`, { method: 'DELETE', requireToken: true });
+      setAddrMsg('Address removed.');
+      await onAuthChanged();
+    } catch (err) {
+      setAddrMsg(err instanceof Error ? err.message : 'Failed to delete address.');
+    }
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
@@ -316,6 +347,38 @@ export function AccountView({
       await onAuthChanged();
     } catch (err) {
       setProfMsg(err instanceof Error ? err.message : 'Update failed.');
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwMsg(null);
+    if (nextPw.length < 6) {
+      setPwMsg({ text: 'New password must be at least 6 characters.', isError: true });
+      return;
+    }
+    if (nextPw !== confirmPw) {
+      setPwMsg({ text: 'New password and confirmation do not match.', isError: true });
+      return;
+    }
+    setPwBusy(true);
+    try {
+      const res = await apiRequest<{ message: string }>('/api/auth/change-password', {
+        method: 'POST',
+        requireToken: true,
+        body: JSON.stringify({ currentPassword: curPw, newPassword: nextPw }),
+      });
+      setCurPw('');
+      setNextPw('');
+      setConfirmPw('');
+      setPwMsg({ text: res.message || 'Password updated successfully.', isError: false });
+    } catch (err) {
+      setPwMsg({
+        text: err instanceof Error ? err.message : 'Unable to change password.',
+        isError: true,
+      });
+    } finally {
+      setPwBusy(false);
     }
   };
 
@@ -938,6 +1001,7 @@ export function AccountView({
             >
               Save Address
             </button>
+            {addrMsg && <p className="text-xs text-[#2D5A3D]">{addrMsg}</p>}
           </form>
         </div>
       )}
@@ -1035,33 +1099,86 @@ export function AccountView({
       {/* Profile & Notifications Tab */}
       {section === 'profile' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-          <form onSubmit={handleSaveProfile} className="lg:col-span-5 bg-white rounded-xl border border-[#E6DEC8] p-5 space-y-4">
-            <h2 className="font-sans text-sm font-semibold text-[#231710]">Update Profile</h2>
-            <div>
-              <label htmlFor="prof-name" className="block text-xs text-[#6B584B] mb-1">Full Name</label>
-              <input
-                id="prof-name"
-                type="text"
-                value={profName}
-                onChange={(e) => setProfName(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-lg border border-[#D8CCB8] bg-[#FAF8F4]"
-              />
-            </div>
-            <div>
-              <label htmlFor="prof-phone" className="block text-xs text-[#6B584B] mb-1">Mobile Number</label>
-              <input
-                id="prof-phone"
-                type="tel"
-                value={profPhone}
-                onChange={(e) => setProfPhone(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-lg border border-[#D8CCB8] bg-[#FAF8F4]"
-              />
-            </div>
-            <button type="submit" className="px-4 py-2 rounded-lg bg-[#2D5A3D] text-white text-xs font-semibold">
-              Save Changes
-            </button>
-            {profMsg && <p className="text-xs text-[#2D5A3D]">{profMsg}</p>}
-          </form>
+          <div className="lg:col-span-5 space-y-5">
+            <form onSubmit={handleSaveProfile} className="bg-white rounded-xl border border-[#E6DEC8] p-5 space-y-4">
+              <h2 className="font-sans text-sm font-semibold text-[#231710]">Update Profile</h2>
+              <div>
+                <label htmlFor="prof-name" className="block text-xs text-[#6B584B] mb-1">Full Name</label>
+                <input
+                  id="prof-name"
+                  type="text"
+                  value={profName}
+                  onChange={(e) => setProfName(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-[#D8CCB8] bg-[#FAF8F4]"
+                />
+              </div>
+              <div>
+                <label htmlFor="prof-phone" className="block text-xs text-[#6B584B] mb-1">Mobile Number</label>
+                <input
+                  id="prof-phone"
+                  type="tel"
+                  value={profPhone}
+                  onChange={(e) => setProfPhone(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-[#D8CCB8] bg-[#FAF8F4]"
+                />
+              </div>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-[#2D5A3D] text-white text-xs font-semibold">
+                Save Changes
+              </button>
+              {profMsg && <p className="text-xs text-[#2D5A3D]">{profMsg}</p>}
+            </form>
+
+            <form onSubmit={handleChangePassword} className="bg-white rounded-xl border border-[#E6DEC8] p-5 space-y-3.5">
+              <h2 className="font-sans text-sm font-semibold text-[#231710]">Change Password</h2>
+              <div>
+                <label htmlFor="pw-cur" className="block text-xs text-[#6B584B] mb-1">Current Password</label>
+                <input
+                  id="pw-cur"
+                  type="password"
+                  value={curPw}
+                  onChange={(e) => setCurPw(e.target.value)}
+                  placeholder="Required if you already have a password"
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-[#D8CCB8] bg-[#FAF8F4]"
+                />
+              </div>
+              <div>
+                <label htmlFor="pw-new" className="block text-xs text-[#6B584B] mb-1">New Password (min 6 chars)</label>
+                <input
+                  id="pw-new"
+                  type="password"
+                  required
+                  minLength={6}
+                  value={nextPw}
+                  onChange={(e) => setNextPw(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-[#D8CCB8] bg-[#FAF8F4]"
+                />
+              </div>
+              <div>
+                <label htmlFor="pw-confirm" className="block text-xs text-[#6B584B] mb-1">Confirm New Password</label>
+                <input
+                  id="pw-confirm"
+                  type="password"
+                  required
+                  minLength={6}
+                  value={confirmPw}
+                  onChange={(e) => setConfirmPw(e.target.value)}
+                  className="w-full px-3 py-2 text-sm rounded-lg border border-[#D8CCB8] bg-[#FAF8F4]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={pwBusy}
+                className="px-4 py-2 rounded-lg bg-[#3B2314] hover:bg-[#231710] text-white text-xs font-semibold disabled:opacity-50"
+              >
+                {pwBusy ? 'Updating...' : 'Update Password'}
+              </button>
+              {pwMsg && (
+                <p className={`text-xs ${pwMsg.isError ? 'text-[#9E3A2F]' : 'text-[#2D5A3D]'}`}>
+                  {pwMsg.text}
+                </p>
+              )}
+            </form>
+          </div>
 
           <div className="lg:col-span-7 bg-white rounded-xl border border-[#E6DEC8] p-5 space-y-3">
             <h2 className="font-sans text-sm font-semibold text-[#231710] flex items-center gap-1.5">

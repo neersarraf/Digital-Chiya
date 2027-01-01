@@ -107,7 +107,7 @@ export function ContactView({ settings, zones, lang }: ContactViewProps) {
               <p className="text-xs text-[#6B584B]">
                 {mapConfirmed
                   ? `Exact shop coordinates (${lat.toFixed(4)}, ${lng.toFixed(4)})`
-                  : 'Default Birgunj center shown — shop owner can confirm exact GPS coordinates in Admin Settings.'}
+                  : 'Adarsh Nagar, Birgunj, Parsa, Nepal'}
               </p>
             </div>
             <a

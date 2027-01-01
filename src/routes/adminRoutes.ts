@@ -1,5 +1,6 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
-import { asc, desc, eq, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, or, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   codSettlements,
@@ -26,6 +27,10 @@ import { hashPassword, requireRole, type AuthRequest } from '../middleware/auth.
 import { emitRealtimeEvent } from '../lib/realtime.ts';
 import { generateTransactionRef } from '../lib/payments.ts';
 import {
+  consumeInventoryForOrder,
+  restoreOrderResourcesOnCancel,
+} from '../lib/orderIntegrity.ts';
+import {
   calculateRiderPeriodPayroll,
   sanitizeCompensationPlan,
   type DeliveredOrderMetrics,
@@ -35,6 +40,8 @@ import {
   formatOrderNumber,
   isSafeHttpOrAssetUrl,
   isSafeUploadedImageOrUrl,
+  isValidNepalMobile,
+  parsePositiveIntId,
   type OrderStatus,
   type PaymentStatus,
 } from '../utils/pricing.ts';
@@ -96,9 +103,15 @@ adminRouter.get('/overview', async (_req, res) => {
       }
     }
 
-    // Best-selling products from real order items
+    // Best-selling products from real non-cancelled order items
+    const activeOrderIds = new Set(
+      allOrders
+        .filter((o) => !['CANCELLED', 'REJECTED', 'FAILED_DELIVERY'].includes(o.status))
+        .map((o) => o.id),
+    );
     const productSales = new Map<string, { name: string; quantity: number; revenueNpr: number }>();
     for (const item of allItems) {
+      if (!activeOrderIds.has(item.orderId)) continue;
       const key = item.historicalProductName;
       const prev = productSales.get(key) ?? { name: key, quantity: 0, revenueNpr: 0 };
       prev.quantity += item.quantity;
@@ -210,8 +223,13 @@ adminRouter.get('/orders', async (req, res) => {
 
 adminRouter.patch('/orders/:id/status', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid order ID.' });
+      return;
+    }
     const nextStatus = String(req.body?.status || '').toUpperCase() as OrderStatus;
+    const cancelReason = String(req.body?.reason || 'Updated by Siya Chiya Admin').trim().slice(0, 200);
     const [order] = await db.select().from(orders).where(eq(orders.id, id));
     if (!order) {
       res.status(404).json({ error: 'Order not found.' });
@@ -223,39 +241,90 @@ adminRouter.patch('/orders/:id/status', async (req: AuthRequest, res) => {
       return;
     }
 
+    if (order.status === nextStatus) {
+      res.json({ order });
+      return;
+    }
+
     const now = new Date();
     const updatePayload: Record<string, unknown> = { status: nextStatus, updatedAt: now };
     if (nextStatus === 'DELIVERED' && order.paymentMethod === 'COD') {
       updatePayload.paymentStatus = 'PAID';
-      await db
-        .update(payments)
-        .set({ status: 'PAID', verifiedAt: now, updatedAt: now })
-        .where(eq(payments.orderId, id));
+    }
+    if (nextStatus === 'CANCELLED' || nextStatus === 'REJECTED') {
+      updatePayload.cancelledBy = 'ADMIN';
+      updatePayload.cancelledReason = cancelReason;
     }
 
-    const [updated] = await db
-      .update(orders)
-      .set(updatePayload)
-      .where(eq(orders.id, id))
-      .returning();
+    const txOutcome = await db.transaction(async (tx) => {
+      const [updated] = await tx
+        .update(orders)
+        .set(updatePayload)
+        .where(and(eq(orders.id, id), eq(orders.status, order.status)))
+        .returning();
 
-    if (order.userId) {
-      await db.insert(notifications).values({
-        userId: order.userId,
-        audience: 'CUSTOMER',
-        orderId: order.id,
-        channel: 'IN_APP',
-        title: `Order ${order.orderNumber} — ${nextStatus.replace(/_/g, ' ')}`,
-        message: `Your Siya Chiya order status is now ${nextStatus.replace(/_/g, ' ').toLowerCase()}.`,
-      });
+      if (!updated) return null;
+
+      if (nextStatus === 'DELIVERED' && order.paymentMethod === 'COD') {
+        await tx
+          .update(payments)
+          .set({ status: 'PAID', verifiedAt: now, updatedAt: now })
+          .where(eq(payments.orderId, id));
+      }
+
+      if (nextStatus === 'CANCELLED' || nextStatus === 'REJECTED') {
+        await restoreOrderResourcesOnCancel(tx, updated);
+      }
+
+      const [assignRow] = await tx
+        .select()
+        .from(deliveryAssignments)
+        .where(eq(deliveryAssignments.orderId, order.id));
+
+      if (
+        assignRow &&
+        (nextStatus === 'OUT_FOR_DELIVERY' ||
+          nextStatus === 'DELIVERED' ||
+          nextStatus === 'FAILED_DELIVERY')
+      ) {
+        await tx
+          .update(deliveryAssignments)
+          .set({
+            status: nextStatus,
+            pickedUpAt: nextStatus === 'OUT_FOR_DELIVERY' ? now : assignRow.pickedUpAt,
+            deliveredAt: nextStatus === 'DELIVERED' ? now : assignRow.deliveredAt,
+          })
+          .where(eq(deliveryAssignments.id, assignRow.id));
+
+        if (nextStatus === 'DELIVERED') {
+          await tx
+            .update(deliveryPersonnel)
+            .set({ totalDeliveries: sql`${deliveryPersonnel.totalDeliveries} + 1` })
+            .where(eq(deliveryPersonnel.id, assignRow.deliveryPersonnelId));
+        }
+      }
+
+      if (order.userId) {
+        await tx.insert(notifications).values({
+          userId: order.userId,
+          audience: 'CUSTOMER',
+          orderId: order.id,
+          channel: 'IN_APP',
+          title: `Order ${order.orderNumber} — ${nextStatus.replace(/_/g, ' ')}`,
+          message: `Your Siya Chiya order status is now ${nextStatus.replace(/_/g, ' ').toLowerCase()}.`,
+        });
+      }
+
+      return { updated, riderId: assignRow?.deliveryPersonnelId ?? null };
+    });
+
+    if (!txOutcome) {
+      res.status(409).json({ error: 'Order status was updated concurrently. Please refresh.' });
+      return;
     }
 
-    const [assignRow] = await db
-      .select({ riderId: deliveryAssignments.deliveryPersonnelId })
-      .from(deliveryAssignments)
-      .where(eq(deliveryAssignments.orderId, order.id));
     const channels = ['admin', `order:${order.orderNumber}`, 'delivery:all'];
-    if (assignRow?.riderId) channels.push(`delivery:${assignRow.riderId}`);
+    if (txOutcome.riderId) channels.push(`delivery:${txOutcome.riderId}`);
     emitRealtimeEvent(channels, {
       type: 'order:updated',
       orderNumber: order.orderNumber,
@@ -263,7 +332,7 @@ adminRouter.patch('/orders/:id/status', async (req: AuthRequest, res) => {
       status: nextStatus,
     });
 
-    res.json({ order: updated });
+    res.json({ order: txOutcome.updated });
   } catch (error) {
     console.error('Update order status error:', error);
     res.status(500).json({ error: 'Failed to update order status.' });
@@ -272,7 +341,11 @@ adminRouter.patch('/orders/:id/status', async (req: AuthRequest, res) => {
 
 adminRouter.patch('/orders/:id/payment-status', async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid order ID.' });
+      return;
+    }
     const paymentStatus = String(req.body?.paymentStatus || '').toUpperCase() as PaymentStatus;
     const valid: PaymentStatus[] = ['PENDING', 'PAID', 'FAILED', 'REFUNDED', 'CASH_ON_DELIVERY'];
     if (!valid.includes(paymentStatus)) {
@@ -312,7 +385,11 @@ adminRouter.patch('/orders/:id/payment-status', async (req, res) => {
 
 adminRouter.post('/orders/:id/assign', async (req: AuthRequest, res) => {
   try {
-    const orderId = Number(req.params.id);
+    const orderId = parsePositiveIntId(req.params.id);
+    if (!orderId) {
+      res.status(400).json({ error: 'Invalid order ID.' });
+      return;
+    }
     const deliveryPersonnelId = Number(req.body?.deliveryPersonnelId);
     if (!Number.isInteger(deliveryPersonnelId) || deliveryPersonnelId <= 0) {
       res.status(400).json({ error: 'Please select a delivery partner.' });
@@ -487,7 +564,11 @@ adminRouter.post('/products', async (req, res) => {
 
 adminRouter.patch('/products/:id', async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid product ID.' });
+      return;
+    }
     const b = req.body ?? {};
     const update: Record<string, unknown> = { updatedAt: new Date() };
 
@@ -532,7 +613,11 @@ adminRouter.patch('/products/:id', async (req, res) => {
 
 adminRouter.delete('/products/:id', async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid product ID.' });
+      return;
+    }
     await db.delete(products).where(eq(products.id, id));
     emitRealtimeEvent(['storefront', 'admin'], { type: 'storefront:updated' });
     res.json({ deleted: true });
@@ -602,9 +687,21 @@ adminRouter.get('/customers', async (_req, res) => {
 
 adminRouter.patch('/customers/:id', async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid customer ID.' });
+      return;
+    }
     const isActive = Boolean(req.body?.isActive);
-    await db.update(users).set({ isActive, updatedAt: new Date() }).where(eq(users.id, id));
+    const updated = await db
+      .update(users)
+      .set({ isActive, updatedAt: new Date() })
+      .where(and(eq(users.id, id), eq(users.role, 'CUSTOMER')))
+      .returning({ id: users.id });
+    if (updated.length === 0) {
+      res.status(404).json({ error: 'Customer account not found.' });
+      return;
+    }
     res.json({ ok: true });
   } catch (error) {
     console.error('Toggle customer error:', error);
@@ -677,7 +774,11 @@ adminRouter.post('/zones', async (req, res) => {
 
 adminRouter.patch('/zones/:id', async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid zone ID.' });
+      return;
+    }
     const b = req.body ?? {};
     const update: Record<string, unknown> = {};
     if (b.name !== undefined) update.name = String(b.name).trim();
@@ -698,7 +799,11 @@ adminRouter.patch('/zones/:id', async (req, res) => {
 
 adminRouter.delete('/zones/:id', async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid zone ID.' });
+      return;
+    }
     await db.delete(deliveryZones).where(eq(deliveryZones.id, id));
     res.json({ deleted: true });
   } catch (error) {
@@ -712,12 +817,26 @@ adminRouter.post('/riders', async (req, res) => {
     const b = req.body ?? {};
     const fullName = String(b.fullName || '').trim();
     const phone = String(b.phone || '').trim();
+    const email = b.email ? String(b.email).trim().toLowerCase() : null;
     const password = String(b.password || '');
     const vehicleType = String(b.vehicleType || 'Scooter').trim();
     const vehicleNumber = String(b.vehicleNumber || '').trim();
 
     if (!fullName || !phone || password.length < 6) {
       res.status(400).json({ error: 'Rider name, phone, and login password (min 6 chars) are required.' });
+      return;
+    }
+    if (!isValidNepalMobile(phone)) {
+      res.status(400).json({ error: 'Please enter a valid Nepal mobile number for the rider.' });
+      return;
+    }
+
+    const dupCond = email
+      ? or(eq(users.phone, phone), eq(users.email, email))
+      : eq(users.phone, phone);
+    const existingUsers = await db.select({ id: users.id }).from(users).where(dupCond);
+    if (existingUsers.length > 0) {
+      res.status(409).json({ error: 'A user account with this mobile number or email already exists.' });
       return;
     }
 
@@ -731,38 +850,42 @@ adminRouter.post('/riders', async (req, res) => {
       payoutCycle: b.payoutCycle,
     });
 
-    const [user] = await db
-      .insert(users)
-      .values({
-        fullName,
-        phone,
-        email: b.email ? String(b.email).trim().toLowerCase() : null,
-        passwordHash: hashPassword(password),
-        role: 'DELIVERY',
-        isActive: true,
-      })
-      .returning();
+    const created = await db.transaction(async (tx) => {
+      const [user] = await tx
+        .insert(users)
+        .values({
+          fullName,
+          phone,
+          email,
+          passwordHash: hashPassword(password),
+          role: 'DELIVERY',
+          isActive: true,
+        })
+        .returning();
 
-    const [rider] = await db
-      .insert(deliveryPersonnel)
-      .values({
-        userId: user.id,
-        phone,
-        vehicleType,
-        vehicleNumber,
-        isAvailable: true,
-        activeZoneId: b.activeZoneId ? Number(b.activeZoneId) : null,
-        compensationMode: plan.compensationMode,
-        monthlySalaryNpr: plan.monthlySalaryNpr,
-        deliveryFeeSharePercent: plan.deliveryFeeSharePercent,
-        perDeliveryFixedNpr: plan.perDeliveryFixedNpr,
-        chaiCommissionType: plan.chaiCommissionType,
-        chaiCommissionValue: plan.chaiCommissionValue,
-        payoutCycle: plan.payoutCycle,
-      })
-      .returning();
+      const [rider] = await tx
+        .insert(deliveryPersonnel)
+        .values({
+          userId: user.id,
+          phone,
+          vehicleType,
+          vehicleNumber,
+          isAvailable: true,
+          activeZoneId: b.activeZoneId ? Number(b.activeZoneId) : null,
+          compensationMode: plan.compensationMode,
+          monthlySalaryNpr: plan.monthlySalaryNpr,
+          deliveryFeeSharePercent: plan.deliveryFeeSharePercent,
+          perDeliveryFixedNpr: plan.perDeliveryFixedNpr,
+          chaiCommissionType: plan.chaiCommissionType,
+          chaiCommissionValue: plan.chaiCommissionValue,
+          payoutCycle: plan.payoutCycle,
+        })
+        .returning();
 
-    res.status(201).json({ rider: { ...rider, fullName: user.fullName } });
+      return { ...rider, fullName: user.fullName };
+    });
+
+    res.status(201).json({ rider: created });
   } catch (error) {
     console.error('Create rider error:', error);
     res.status(500).json({ error: 'Failed to register delivery partner.' });
@@ -771,10 +894,19 @@ adminRouter.post('/riders', async (req, res) => {
 
 adminRouter.patch('/riders/:id', async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid rider ID.' });
+      return;
+    }
     const b = req.body ?? {};
-    const update: Record<string, unknown> = {};
+    const [existing] = await db.select().from(deliveryPersonnel).where(eq(deliveryPersonnel.id, id));
+    if (!existing) {
+      res.status(404).json({ error: 'Delivery partner not found.' });
+      return;
+    }
 
+    const update: Record<string, unknown> = {};
     if (b.isAvailable !== undefined) update.isAvailable = Boolean(b.isAvailable);
     if (b.vehicleType !== undefined) update.vehicleType = String(b.vehicleType).trim();
     if (b.vehicleNumber !== undefined) update.vehicleNumber = String(b.vehicleNumber).trim();
@@ -789,11 +921,6 @@ adminRouter.patch('/riders/:id', async (req, res) => {
       b.chaiCommissionValue !== undefined ||
       b.payoutCycle !== undefined
     ) {
-      const [existing] = await db.select().from(deliveryPersonnel).where(eq(deliveryPersonnel.id, id));
-      if (!existing) {
-        res.status(404).json({ error: 'Delivery partner not found.' });
-        return;
-      }
       const plan = sanitizeCompensationPlan({
         compensationMode: b.compensationMode ?? existing.compensationMode,
         monthlySalaryNpr: b.monthlySalaryNpr ?? existing.monthlySalaryNpr,
@@ -812,11 +939,27 @@ adminRouter.patch('/riders/:id', async (req, res) => {
       update.payoutCycle = plan.payoutCycle;
     }
 
-    const [updated] = await db
-      .update(deliveryPersonnel)
-      .set(update)
-      .where(eq(deliveryPersonnel.id, id))
-      .returning();
+    if (b.newPassword !== undefined && String(b.newPassword).length > 0) {
+      const newPassword = String(b.newPassword);
+      if (newPassword.length < 6) {
+        res.status(400).json({ error: 'New rider password must be at least 6 characters.' });
+        return;
+      }
+      await db
+        .update(users)
+        .set({ passwordHash: hashPassword(newPassword), updatedAt: new Date() })
+        .where(eq(users.id, existing.userId));
+    }
+
+    let updated = existing;
+    if (Object.keys(update).length > 0) {
+      const [row] = await db
+        .update(deliveryPersonnel)
+        .set(update)
+        .where(eq(deliveryPersonnel.id, id))
+        .returning();
+      updated = row;
+    }
 
     emitRealtimeEvent(['admin', `delivery:${id}`, 'delivery:all'], { type: 'payroll:updated' });
     res.json({ ok: true, rider: updated });
@@ -873,7 +1016,11 @@ adminRouter.post('/coupons', async (req, res) => {
 
 adminRouter.patch('/coupons/:id', async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid coupon ID.' });
+      return;
+    }
     const isActive = Boolean(req.body?.isActive);
     const [updated] = await db
       .update(coupons)
@@ -889,7 +1036,11 @@ adminRouter.patch('/coupons/:id', async (req, res) => {
 
 adminRouter.delete('/coupons/:id', async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid coupon ID.' });
+      return;
+    }
     await db.delete(coupons).where(eq(coupons.id, id));
     res.json({ deleted: true });
   } catch (error) {
@@ -944,7 +1095,11 @@ adminRouter.post('/inventory', async (req, res) => {
 
 adminRouter.patch('/inventory/:id/adjust', async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid inventory ID.' });
+      return;
+    }
     const delta = Number(req.body?.changeAmount || 0);
     const notes = String(req.body?.notes || 'Manual adjustment').trim();
     const [item] = await db.select().from(inventory).where(eq(inventory.id, id));
@@ -1013,17 +1168,19 @@ adminRouter.get('/reports', async (req, res) => {
     const activeOrders = filteredOrders.filter(
       (o) => !['CANCELLED', 'REJECTED', 'FAILED_DELIVERY'].includes(o.status),
     );
+    const activeOrderIds = new Set(activeOrders.map((o) => o.id));
     const totalRevenueNpr = activeOrders.reduce((s, o) => s + o.grandTotalNpr, 0);
     const totalChaiSubtotalNpr = activeOrders.reduce((s, o) => s + o.subtotalNpr, 0);
     const totalDeliveryFeeNpr = activeOrders.reduce((s, o) => s + o.deliveryChargeNpr, 0);
     const totalDiscountNpr = activeOrders.reduce((s, o) => s + o.discountNpr, 0);
 
-    // Product-wise sales
+    // Product-wise sales (only non-cancelled active orders)
     const productMap = new Map<string, { name: string; category: string; units: number; revenueNpr: number }>();
     const categoryMap = new Map<string, { category: string; units: number; revenueNpr: number }>();
     const cupsByOrder = new Map<number, number>();
     for (const item of filteredItems) {
       cupsByOrder.set(item.orderId, (cupsByOrder.get(item.orderId) ?? 0) + item.quantity);
+      if (!activeOrderIds.has(item.orderId)) continue;
       const p = productMap.get(item.historicalProductName) ?? {
         name: item.historicalProductName,
         category: item.historicalCategoryName,
@@ -1094,8 +1251,17 @@ adminRouter.get('/reports', async (req, res) => {
 
       const calc = calculateRiderPeriodPayroll(plan, deliveredMetrics, {
         workingDays: salaryDays,
-        daysInPeriod: salaryDays,
+        daysInPeriod: 30,
       });
+
+      // Scale yearly base salary accurately across 12 months instead of capping at 1 month
+      const salaryEnabled =
+        plan.compensationMode === 'SALARY' || plan.compensationMode === 'SALARY_PLUS_COMMISSION';
+      const scaledBaseSalaryNpr =
+        range === 'yearly' && salaryEnabled
+          ? plan.monthlySalaryNpr * 12
+          : calc.baseSalaryNpr;
+      const totalAccruedNpr = scaledBaseSalaryNpr + calc.totalCommissionNpr;
 
       const paidInWindowNpr = allPayouts
         .filter(
@@ -1115,10 +1281,10 @@ adminRouter.get('/reports', async (req, res) => {
         cupsDelivered: calc.totalCupsDelivered,
         chaiSalesNpr: calc.totalChaiSalesNpr,
         deliveryFeesCollectedNpr: calc.totalDeliveryFeesCollectedNpr,
-        baseSalaryNpr: calc.baseSalaryNpr,
+        baseSalaryNpr: scaledBaseSalaryNpr,
         deliveryFeeCommissionNpr: calc.deliveryFeeCommissionNpr,
         chaiCommissionNpr: calc.chaiCommissionNpr,
-        totalAccruedNpr: calc.grossEarningsNpr,
+        totalAccruedNpr,
         paidInWindowNpr,
       };
     });
@@ -1290,7 +1456,7 @@ adminRouter.put('/settings', async (req, res) => {
 // ======================== RIDER COD CASH SETTLEMENTS ========================
 adminRouter.get('/cod-settlements', async (_req, res) => {
   try {
-    const [riders, assignments, allOrders, settlements] = await Promise.all([
+    const [riders, assignments, allOrders, allSettlements] = await Promise.all([
       db
         .select({
           id: deliveryPersonnel.id,
@@ -1302,7 +1468,7 @@ adminRouter.get('/cod-settlements', async (_req, res) => {
         .innerJoin(users, eq(deliveryPersonnel.userId, users.id)),
       db.select().from(deliveryAssignments),
       db.select().from(orders),
-      db.select().from(codSettlements).orderBy(desc(codSettlements.settledAt)).limit(60),
+      db.select().from(codSettlements).orderBy(desc(codSettlements.settledAt)),
     ]);
 
     const orderMap = new Map(allOrders.map((o) => [o.id, o]));
@@ -1319,7 +1485,7 @@ adminRouter.get('/cod-settlements', async (_req, res) => {
           totalCollectedNpr += ord.grandTotalNpr;
         }
       }
-      const totalSettledNpr = settlements
+      const totalSettledNpr = allSettlements
         .filter((s) => s.deliveryPersonnelId === r.id)
         .reduce((sum, s) => sum + s.amountNpr, 0);
 
@@ -1336,8 +1502,9 @@ adminRouter.get('/cod-settlements', async (_req, res) => {
     });
 
     res.json({
+      riders: summaries,
       summaries,
-      settlements: settlements.map((s) => ({
+      settlements: allSettlements.slice(0, 60).map((s) => ({
         ...s,
         riderName: riderNameMap.get(s.deliveryPersonnelId) ?? 'Rider',
       })),
@@ -1418,10 +1585,26 @@ adminRouter.get('/subscriptions', async (_req, res) => {
 
 adminRouter.post('/subscriptions/:id/generate-order', async (req: AuthRequest, res) => {
   try {
-    const subId = Number(req.params.id);
+    const subId = parsePositiveIntId(req.params.id);
+    if (!subId) {
+      res.status(400).json({ error: 'Invalid subscription ID.' });
+      return;
+    }
     const [sub] = await db.select().from(teaSubscriptions).where(eq(teaSubscriptions.id, subId));
     if (!sub || sub.status !== 'ACTIVE') {
       res.status(400).json({ error: 'Only active subscriptions can generate today’s order.' });
+      return;
+    }
+
+    const now = new Date();
+    const ktmOffsetMs = (5 * 60 + 45) * 60 * 1000;
+    const ktmNow = new Date(now.getTime() + ktmOffsetMs);
+    const todayStr = `${ktmNow.getUTCFullYear()}-${String(ktmNow.getUTCMonth() + 1).padStart(2, '0')}-${String(ktmNow.getUTCDate()).padStart(2, '0')}`;
+
+    if (sub.lastOrderGeneratedDate === todayStr) {
+      res.status(409).json({
+        error: `Today's order (${todayStr}) has already been generated for this subscription.`,
+      });
       return;
     }
 
@@ -1455,71 +1638,108 @@ adminRouter.post('/subscriptions/:id/generate-order', async (req: AuthRequest, r
         : zone.deliveryChargeNpr;
     const grandTotalNpr = subtotalNpr + deliveryChargeNpr;
 
-    const now = new Date();
-    const ktmOffsetMs = (5 * 60 + 45) * 60 * 1000;
-    const ktmNow = new Date(now.getTime() + ktmOffsetMs);
-    const todayStr = `${ktmNow.getUTCFullYear()}-${String(ktmNow.getUTCMonth() + 1).padStart(2, '0')}-${String(ktmNow.getUTCDate()).padStart(2, '0')}`;
-    const [{ totalCount }] = await db.select({ totalCount: sql<number>`count(*)::int` }).from(orders);
-    const orderNumber = formatOrderNumber(now, totalCount + 1);
+    const isBeverage = (cat?.slug ?? '') !== 'snacks-bakery';
+    const usesKulhad =
+      prod.slug.includes('matka') ||
+      sub.customizationsSummary.toLowerCase().includes('kulhad');
 
-    const [createdOrder] = await db
-      .insert(orders)
-      .values({
+    const createdOrder = await db.transaction(async (tx) => {
+      // Atomic guard prevents duplicate same-day dispatch on double-clicks
+      const locked = await tx
+        .update(teaSubscriptions)
+        .set({ lastOrderGeneratedDate: todayStr, updatedAt: new Date() })
+        .where(
+          sql`${teaSubscriptions.id} = ${sub.id} AND ${teaSubscriptions.status} = 'ACTIVE' AND (${teaSubscriptions.lastOrderGeneratedDate} IS NULL OR ${teaSubscriptions.lastOrderGeneratedDate} <> ${todayStr})`,
+        )
+        .returning({ id: teaSubscriptions.id });
+
+      if (locked.length === 0) {
+        return null;
+      }
+
+      const [{ maxId }] = await tx
+        .select({ maxId: sql<number>`COALESCE(MAX(${orders.id}), 0)::int` })
+        .from(orders);
+      let orderNumber = formatOrderNumber(now, maxId + 1);
+      const existingNum = await tx
+        .select({ id: orders.id })
+        .from(orders)
+        .where(eq(orders.orderNumber, orderNumber))
+        .limit(1);
+      if (existingNum.length > 0) {
+        orderNumber = `${orderNumber}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      }
+
+      const [ord] = await tx
+        .insert(orders)
+        .values({
+          orderNumber,
+          userId: customer.id,
+          isGuest: false,
+          customerName: customer.fullName,
+          customerPhone: sub.customerPhone,
+          altPhone: '',
+          deliveryZoneId: zone.id,
+          deliveryAddress: sub.deliveryAddress,
+          areaTole: sub.areaTole,
+          landmark: sub.landmark,
+          mapLink: '',
+          deliveryInstructions: `Daily Tea Subscription (${sub.cadence} · ${sub.deliverySlot})`,
+          subtotalNpr,
+          discountNpr: 0,
+          deliveryChargeNpr,
+          grandTotalNpr,
+          status: 'ORDER_CONFIRMED',
+          paymentMethod: 'COD',
+          paymentStatus: 'CASH_ON_DELIVERY',
+          estimatedDeliveryMinutes: zone.estimatedMinutes,
+          isScheduled: true,
+          scheduledFor: `Today (${todayStr}) ${sub.deliverySlot}`,
+          isSampleData: false,
+        })
+        .returning();
+
+      await tx.insert(orderItems).values({
+        orderId: ord.id,
+        productId: prod.id,
+        historicalProductName: prod.name,
+        historicalCategoryName: cat?.name ?? 'Tea',
+        historicalVariantLabel: variantLabel,
+        historicalUnitPriceNpr: unitPriceNpr,
+        customizationsSummary: sub.customizationsSummary,
+        customizationsJson: sub.customizationsJson,
+        quantity: sub.quantity,
+        lineTotalNpr: subtotalNpr,
+      });
+
+      await tx.insert(payments).values({
+        orderId: ord.id,
+        method: 'COD',
+        status: 'CASH_ON_DELIVERY',
+        amountNpr: grandTotalNpr,
+        transactionRef: generateTransactionRef(orderNumber, 'COD'),
+      });
+
+      await consumeInventoryForOrder(tx, {
+        orderId: ord.id,
         orderNumber,
-        userId: customer.id,
-        isGuest: false,
-        customerName: customer.fullName,
-        customerPhone: sub.customerPhone,
-        altPhone: '',
-        deliveryZoneId: zone.id,
-        deliveryAddress: sub.deliveryAddress,
-        areaTole: sub.areaTole,
-        landmark: sub.landmark,
-        mapLink: '',
-        deliveryInstructions: `Daily Tea Subscription (${sub.cadence} · ${sub.deliverySlot})`,
-        subtotalNpr,
-        discountNpr: 0,
-        deliveryChargeNpr,
-        grandTotalNpr,
-        status: 'ORDER_CONFIRMED',
-        paymentMethod: 'COD',
-        paymentStatus: 'CASH_ON_DELIVERY',
-        estimatedDeliveryMinutes: zone.estimatedMinutes,
-        isScheduled: true,
-        scheduledFor: `Today (${todayStr}) ${sub.deliverySlot}`,
-        isSampleData: false,
-      })
-      .returning();
+        totalBeverageCups: isBeverage ? sub.quantity : 0,
+        totalKulhads: usesKulhad ? sub.quantity : 0,
+      });
 
-    await db.insert(orderItems).values({
-      orderId: createdOrder.id,
-      productId: prod.id,
-      historicalProductName: prod.name,
-      historicalCategoryName: cat?.name ?? 'Tea',
-      historicalVariantLabel: variantLabel,
-      historicalUnitPriceNpr: unitPriceNpr,
-      customizationsSummary: sub.customizationsSummary,
-      customizationsJson: sub.customizationsJson,
-      quantity: sub.quantity,
-      lineTotalNpr: subtotalNpr,
+      return ord;
     });
 
-    await db.insert(payments).values({
-      orderId: createdOrder.id,
-      method: 'COD',
-      status: 'CASH_ON_DELIVERY',
-      amountNpr: grandTotalNpr,
-      transactionRef: generateTransactionRef(orderNumber, 'COD'),
-    });
+    if (!createdOrder) {
+      res.status(409).json({
+        error: `Today's order (${todayStr}) has already been generated for this subscription.`,
+      });
+      return;
+    }
 
-    await db
-      .update(teaSubscriptions)
-      .set({ lastOrderGeneratedDate: todayStr, updatedAt: new Date() })
-      .where(eq(teaSubscriptions.id, sub.id));
-
-    emitRealtimeEvent(['admin', `order:${orderNumber}`], {
+    emitRealtimeEvent(['admin', `order:${createdOrder.orderNumber}`], {
       type: 'order:created',
-      orderNumber,
+      orderNumber: createdOrder.orderNumber,
       orderId: createdOrder.id,
       status: createdOrder.status,
       customerName: customer.fullName,
@@ -1527,7 +1747,7 @@ adminRouter.post('/subscriptions/:id/generate-order', async (req: AuthRequest, r
       zoneName: zone.name,
     });
 
-    res.status(201).json({ order: createdOrder });
+    res.status(201).json({ order: createdOrder, orderNumber: createdOrder.orderNumber });
   } catch (error) {
     console.error('Generate subscription order error:', error);
     res.status(500).json({ error: 'Unable to generate today’s subscription order.' });

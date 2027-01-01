@@ -348,3 +348,78 @@ export function isSafeUploadedImageOrUrl(url: string): boolean {
   }
   return isSafeHttpOrAssetUrl(url);
 }
+
+/**
+ * Normalizes a Nepal mobile/landline number to bare local digits (stripping +977 / 977 prefix and punctuation).
+ */
+export function normalizeNepalPhoneDigits(phone: string): string {
+  const digits = String(phone || '').replace(/\D/g, '');
+  if (digits.length === 13 && digits.startsWith('977')) {
+    return digits.slice(3);
+  }
+  if (digits.length === 12 && digits.startsWith('977')) {
+    return digits.slice(3);
+  }
+  return digits;
+}
+
+/**
+ * Verifies whether a user-supplied phone matches an order's phone number.
+ * - 'track': requires full normalized match OR exact last-4-digit match (minimum 4 digits required to prevent 1-digit bypass).
+ * - 'mutate': requires exact full normalized phone match (minimum 7 digits) for cancellations, payment proofs, and payment verification.
+ */
+export function matchesOrderPhone(
+  orderPhone: string,
+  inputPhone: string,
+  mode: 'track' | 'mutate' = 'track',
+): boolean {
+  const cleanOrder = normalizeNepalPhoneDigits(orderPhone);
+  const cleanInput = normalizeNepalPhoneDigits(inputPhone);
+  if (!cleanOrder || !cleanInput) return false;
+
+  if (mode === 'mutate') {
+    return cleanInput.length >= 7 && cleanOrder === cleanInput;
+  }
+
+  if (cleanInput.length < 4) return false;
+  if (cleanOrder === cleanInput) return true;
+  if (cleanInput.length === 4) {
+    return cleanOrder.length >= 4 && cleanOrder.slice(-4) === cleanInput;
+  }
+  return cleanInput.length >= 7 && cleanOrder.endsWith(cleanInput);
+}
+
+export function parsePositiveIntId(raw: unknown): number | null {
+  const num = Number(raw);
+  if (!Number.isInteger(num) || num <= 0) return null;
+  return num;
+}
+
+const SINGLE_SELECT_CUSTOMIZATION_GROUPS = new Set(['sugar', 'milk', 'strength', 'ginger']);
+
+/**
+ * Deduplicates customization IDs, filters out customizations belonging to other products,
+ * and enforces at most one option per single-select group (sugar, milk, strength, ginger).
+ */
+export function sanitizeSelectedCustomizations<
+  T extends { id: number; productId: number | null; groupName: string },
+>(productId: number, requestedIds: number[], allCustomizations: T[]): T[] {
+  const uniqueIds = Array.from(new Set(requestedIds.filter((id) => Number.isInteger(id) && id > 0)));
+  const byId = new Map(allCustomizations.map((c) => [c.id, c]));
+  const seenSingleGroups = new Set<string>();
+  const result: T[] = [];
+
+  for (const id of uniqueIds) {
+    const c = byId.get(id);
+    if (!c) continue;
+    if (c.productId !== null && c.productId !== productId) continue;
+    const groupKey = String(c.groupName || '').trim().toLowerCase();
+    if (SINGLE_SELECT_CUSTOMIZATION_GROUPS.has(groupKey)) {
+      if (seenSingleGroups.has(groupKey)) continue;
+      seenSingleGroups.add(groupKey);
+    }
+    result.push(c);
+  }
+  return result;
+}
+

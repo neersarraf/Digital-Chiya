@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -7,10 +7,10 @@ import {
   Gift,
   LocateFixed,
   MapPin,
-  ShieldCheck,
   Wallet,
 } from 'lucide-react';
 import type {
+  AppliedCoupon,
   AuthUser,
   CartItem,
   DeliveryZone,
@@ -24,6 +24,7 @@ import {
   calculateOrderTotals,
   formatNpr,
   getAvailableDeliverySlots,
+  isSafeHttpOrAssetUrl,
   isValidNepalMobile,
   type PaymentMethod,
 } from '../utils/pricing';
@@ -37,7 +38,7 @@ interface CheckoutViewProps {
   zones: DeliveryZone[];
   selectedZoneId: number | null;
   onSelectZone: (zoneId: number) => void;
-  appliedCoupon: { code: string; discountNpr: number; description: string } | null;
+  appliedCoupon: AppliedCoupon | null;
   paymentGateways: PaymentGatewayInfo;
   settings: Record<string, string>;
   loyaltyPoints: number;
@@ -115,6 +116,13 @@ export function CheckoutView({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const enabledMethodKey = effectivePaymentOptions.map((o) => o.id).join(',');
+  useEffect(() => {
+    if (!effectivePaymentOptions.some((o) => o.id === paymentMethod)) {
+      setPaymentMethod(effectivePaymentOptions[0].id);
+    }
+  }, [enabledMethodKey, paymentMethod]);
+
   const shopStatus = (settings['shop_status'] || 'OPEN').toUpperCase();
   const isShopClosed = shopStatus === 'CLOSED';
   const busyExtraMin = shopStatus === 'BUSY' ? Number(settings['busy_extra_minutes'] || '15') : 0;
@@ -153,14 +161,14 @@ export function CheckoutView({
       };
     }
 
-    const couponMock = appliedCoupon
+    const couponInput = appliedCoupon
       ? {
           code: appliedCoupon.code,
-          discountType: 'FIXED' as const,
-          discountValue: appliedCoupon.discountNpr,
-          minOrderNpr: 0,
-          maxDiscountNpr: null,
-          firstOrderOnly: false,
+          discountType: appliedCoupon.discountType ?? ('FIXED' as const),
+          discountValue: appliedCoupon.discountValue ?? appliedCoupon.discountNpr,
+          minOrderNpr: appliedCoupon.minOrderNpr ?? 0,
+          maxDiscountNpr: appliedCoupon.maxDiscountNpr ?? null,
+          firstOrderOnly: appliedCoupon.firstOrderOnly ?? false,
           expiresAt: null,
           usageLimit: null,
           usedCount: 0,
@@ -170,7 +178,7 @@ export function CheckoutView({
 
     return calculateOrderTotals({
       items: pricingItems,
-      coupon: couponMock,
+      coupon: couponInput,
       zone: activeZone,
       bulkOptions: { minCups: bulkMinCups, discountPercent: bulkDiscountPct },
       loyaltyOptions: {
@@ -250,6 +258,14 @@ export function CheckoutView({
     }
     if (!isValidNepalMobile(customerPhone)) {
       setError('Enter a valid Nepal mobile number (e.g. 9845012345).');
+      return;
+    }
+    if (altPhone.trim() && !isValidNepalMobile(altPhone)) {
+      setError('Enter a valid Nepal alternative phone number or leave it blank.');
+      return;
+    }
+    if (mapLink.trim() && !isSafeHttpOrAssetUrl(mapLink.trim())) {
+      setError('Please enter a valid Google Maps link starting with https:// or leave it blank.');
       return;
     }
     if (!zoneId) {
@@ -459,7 +475,7 @@ export function CheckoutView({
                 >
                   {zones.map((z) => (
                     <option key={z.id} value={z.id}>
-                      {z.name} — {formatNpr(z.deliveryChargeNpr)} (~{z.estimatedMinutes + busyExtraMin} min)
+                      {z.name}
                     </option>
                   ))}
                 </select>
@@ -907,11 +923,6 @@ export function CheckoutView({
               ? 'Placing Your Order...'
               : `${t('placeOrder', lang)} · ${formatNpr(totals.grandTotalNpr)}`}
           </button>
-
-          <p className="text-[11px] text-[#8B7564] flex items-center justify-center gap-1.5">
-            <ShieldCheck className="w-3.5 h-3.5 text-[#2D5A3D]" />
-            Server-verified NPR pricing · Live order tracking
-          </p>
         </aside>
       </form>
     </div>

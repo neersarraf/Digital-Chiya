@@ -2,16 +2,16 @@ import type { Language } from '../types';
 
 const DICTIONARY: Record<string, { en: string; ne: string }> = {
   tagline: {
-    en: 'Every Sip, A Little Happiness.',
-    ne: 'हरेक चुस्कीमा सानो खुसी।',
+    en: 'Birgunj, Parsa, Nepal',
+    ne: 'वीरगञ्ज, पर्सा, नेपाल',
   },
   heroHeadline: {
-    en: 'Your Favourite Chiya, Delivered Fresh!',
-    ne: 'तपाईंको मनपर्ने ताजा चिया, सिधै घरदैलोमा!',
+    en: 'Siya Chiya, Birgunj',
+    ne: 'सिया चिया, वीरगञ्ज',
   },
   heroSub: {
-    en: 'Slow-simmered Nepali Masala Chiya, Ilam green teas, chilled lattes, and warm bakery snacks — brewed to your taste and delivered piping hot across Birgunj, Parsa.',
-    ne: 'ताजा अदुवा, सुकुमेल र इलामको चियापत्तीले बनाइएको स्वादिलो चिया र बेकरी खाजा अब वीरगञ्जभरि तातो-तातो डेलिभरी।',
+    en: 'Order masala chiya, milk tea, coffee, and bakery snacks delivered across Birgunj.',
+    ne: 'वीरगञ्जभरि मसाला चिया, दूध चिया, कफी र बेकरी खाजा अर्डर गर्नुहोस्।',
   },
   orderNow: {
     en: 'Order Now',
@@ -26,8 +26,8 @@ const DICTIONARY: Record<string, { en: string; ne: string }> = {
     ne: 'कम्बो र अफिस प्याक',
   },
   bulkHint: {
-    en: '10% off 10+ cups for Birgunj offices & meetings',
-    ne: 'वीरगञ्ज अफिस र बैठकका लागि १०+ कपमा १०% छुट',
+    en: '',
+    ne: '',
   },
   navHome: { en: 'Home', ne: 'गृहपृष्ठ' },
   navMenu: { en: 'Menu', ne: 'मेनु' },
@@ -35,10 +35,10 @@ const DICTIONARY: Record<string, { en: string; ne: string }> = {
   navContact: { en: 'Contact', ne: 'सम्पर्क' },
   navAccount: { en: 'Account', ne: 'खाता' },
   orderBag: { en: 'Bag', ne: 'झोला' },
-  featuredTitle: { en: 'Featured Brews', ne: 'विशेष चियाहरू' },
-  bestsellersTitle: { en: 'Birgunj Bestsellers', ne: 'वीरगञ्जका सर्वाधिक रुचाइएका' },
-  whyChooseTitle: { en: 'Why Birgunj Chooses Siya Chiya', ne: 'सिया चिया नै किन रोज्ने?' },
-  deliveryZonesTitle: { en: 'Birgunj Delivery Zones & Timing', ne: 'वीरगञ्ज डेलिभरी क्षेत्र र समय' },
+  featuredTitle: { en: 'Popular Menu', ne: 'लोकप्रिय मेनु' },
+  bestsellersTitle: { en: 'Bestsellers', ne: 'सर्वाधिक रुचाइएका' },
+  whyChooseTitle: { en: 'Siya Chiya', ne: 'सिया चिया' },
+  deliveryZonesTitle: { en: 'Delivery Areas', ne: 'डेलिभरी क्षेत्र' },
   customizeAdd: { en: 'Customize & Add', ne: 'छान्नुहोस् र थप्नुहोस्' },
   quickAdd: { en: 'Add to Bag', ne: 'थप्नुहोस्' },
   outOfStock: { en: 'Currently Unavailable', ne: 'हाल उपलब्ध छैन' },
@@ -57,7 +57,7 @@ const DICTIONARY: Record<string, { en: string; ne: string }> = {
   featured: { en: 'Featured', ne: 'विशेष' },
   specials: { en: 'Specials', ne: 'खास परिकार' },
   favourites: { en: 'Favourites', ne: 'मनपरेका' },
-  yourBagTitle: { en: 'Your Tea Bag', ne: 'तपाईंको चिया झोला' },
+  yourBagTitle: { en: 'Order Bag', ne: 'अर्डर झोला' },
   bagEmptyTitle: { en: 'Your bag is empty', ne: 'तपाईंको झोला खाली छ' },
   subtotal: { en: 'Subtotal', ne: 'उप-जम्मा' },
   bulkDiscount: { en: 'Bulk / Office Discount', ne: 'थोक / अफिस छुट' },

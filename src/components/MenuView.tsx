@@ -65,7 +65,6 @@ export function MenuView({
           <h1 className="text-3xl sm:text-4xl font-semibold text-[#231710] mt-1">
             {t('menuTitle', lang)}
           </h1>
-          <p className="text-xs text-[#2D5A3D] mt-1.5 font-medium">{t('bulkHint', lang)}</p>
         </div>
 
         <div className="relative w-full md:w-80">

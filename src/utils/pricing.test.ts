@@ -14,6 +14,9 @@ import {
   isValidNepalMobile,
   isSafeHttpOrAssetUrl,
   isSafeUploadedImageOrUrl,
+  matchesOrderPhone,
+  parsePositiveIntId,
+  sanitizeSelectedCustomizations,
 } from './pricing';
 
 test('calculateUnitPriceNpr sums base, variant, and customization surcharges', () => {
@@ -187,3 +190,38 @@ test('Nepal phone, safe URL, and uploaded photo validators work accurately', () 
   assert.equal(isSafeUploadedImageOrUrl('data:image/webp;base64,UklGRh4AAABXRUJQ'), true);
   assert.equal(isSafeUploadedImageOrUrl('data:image/svg+xml;base64,PHN2Zz4='), false);
 });
+
+test('matchesOrderPhone blocks single-digit bypass and enforces full phone for mutations', () => {
+  assert.equal(matchesOrderPhone('9845012345', '5', 'track'), false);
+  assert.equal(matchesOrderPhone('9845012345', '345', 'track'), false);
+  assert.equal(matchesOrderPhone('9845012345', '2345', 'track'), true);
+  assert.equal(matchesOrderPhone('+977-9845012345', '9845012345', 'track'), true);
+  assert.equal(matchesOrderPhone('9845012345', '2345', 'mutate'), false);
+  assert.equal(matchesOrderPhone('+977 9845012345', '9845012345', 'mutate'), true);
+  assert.equal(matchesOrderPhone('9845012345', '9845012346', 'mutate'), false);
+});
+
+test('parsePositiveIntId rejects NaN, zero, negative, and floats', () => {
+  assert.equal(parsePositiveIntId('42'), 42);
+  assert.equal(parsePositiveIntId(7), 7);
+  assert.equal(parsePositiveIntId('0'), null);
+  assert.equal(parsePositiveIntId('-3'), null);
+  assert.equal(parsePositiveIntId('abc'), null);
+  assert.equal(parsePositiveIntId('1.5'), null);
+});
+
+test('sanitizeSelectedCustomizations deduplicates IDs, filters foreign products, and caps single-select groups', () => {
+  const catalog = [
+    { id: 1, productId: null, groupName: 'sugar' },
+    { id: 2, productId: null, groupName: 'sugar' },
+    { id: 3, productId: null, groupName: 'topping' },
+    { id: 4, productId: null, groupName: 'topping' },
+    { id: 5, productId: 99, groupName: 'topping' },
+  ];
+  const picked = sanitizeSelectedCustomizations(10, [1, 1, 2, 3, 4, 5], catalog);
+  assert.deepEqual(
+    picked.map((p) => p.id),
+    [1, 3, 4],
+  );
+});
+

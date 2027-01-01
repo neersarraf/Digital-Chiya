@@ -10,7 +10,7 @@ import {
 } from '../db/schema.ts';
 import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
 import { emitRealtimeEvent } from '../lib/realtime.ts';
-import { isValidNepalMobile } from '../utils/pricing.ts';
+import { isValidNepalMobile, parsePositiveIntId } from '../utils/pricing.ts';
 
 export const subscriptionRouter = Router();
 
@@ -22,6 +22,12 @@ const ALLOWED_SLOTS = new Set([
   '10:00 AM',
   '03:30 PM',
   '05:30 PM',
+  '07:30 AM – 08:00 AM',
+  '09:30 AM – 10:00 AM',
+  '11:30 AM – 12:00 PM',
+  '02:30 PM – 03:00 PM',
+  '04:30 PM – 05:00 PM',
+  '06:30 PM – 07:00 PM',
 ]);
 
 // GET /api/subscriptions/my - Fetch logged-in customer's recurring tea subscriptions
@@ -174,8 +180,8 @@ subscriptionRouter.post('/', requireAuth, async (req: AuthRequest, res) => {
 // PATCH /api/subscriptions/:id - Pause, resume, cancel, or update quantity/slot
 subscriptionRouter.patch('/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
-    if (!Number.isInteger(id) || id <= 0) {
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
       res.status(400).json({ error: 'Invalid subscription ID.' });
       return;
     }

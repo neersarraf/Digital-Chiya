@@ -23,12 +23,31 @@ import {
   type AuthRequest,
   type UserRole,
 } from '../middleware/auth.ts';
-import { isSafeHttpOrAssetUrl, isValidNepalMobile } from '../utils/pricing.ts';
+import {
+  isSafeHttpOrAssetUrl,
+  isValidNepalMobile,
+  parsePositiveIntId,
+} from '../utils/pricing.ts';
+import { createRateLimiter } from '../middleware/rateLimit.ts';
 
 export const authRouter = Router();
 
+const authRateLimit = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 25,
+  keyPrefix: 'auth',
+  message: 'Too many authentication attempts. Please try again in a few minutes.',
+});
+
+const resetRateLimit = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  maxRequests: 8,
+  keyPrefix: 'auth-reset',
+  message: 'Too many password reset attempts. Please try again later.',
+});
+
 // POST /api/auth/register - Customer registration via mobile number and/or email
-authRouter.post('/register', async (req, res) => {
+authRouter.post('/register', authRateLimit, async (req, res) => {
   try {
     await ensureSeeded();
     const fullName = String(req.body?.fullName || '').trim();
@@ -102,7 +121,7 @@ authRouter.post('/register', async (req, res) => {
 });
 
 // POST /api/auth/login - Login with mobile number or email + password (Customer, Delivery, or Admin)
-authRouter.post('/login', async (req, res) => {
+authRouter.post('/login', authRateLimit, async (req, res) => {
   try {
     await ensureSeeded();
     const identifier = String(req.body?.identifier || '').trim();
@@ -151,8 +170,8 @@ authRouter.post('/login', async (req, res) => {
   }
 });
 
-// POST /api/auth/forgot-password - Generates a time-limited reset code
-authRouter.post('/forgot-password', async (req, res) => {
+// POST /api/auth/forgot-password - Generates a time-limited reset code for CUSTOMER accounts only
+authRouter.post('/forgot-password', resetRateLimit, async (req, res) => {
   try {
     const identifier = String(req.body?.identifier || '').trim();
     if (!identifier) {
@@ -166,11 +185,22 @@ authRouter.post('/forgot-password', async (req, res) => {
       .from(users)
       .where(or(eq(users.email, lower), eq(users.phone, identifier)));
 
-    if (found.length === 0) {
-      // Do not reveal account existence
-      res.json({
-        message: 'If an account matches those details, a password reset code has been generated.',
-      });
+    const genericResponse = {
+      message:
+        'If a customer account matches those details and SMS delivery is configured, a 6-digit reset code will be sent. Otherwise, sign in with Google or contact Siya Chiya Birgunj support for assistance.',
+    };
+
+    const target = found[0];
+    // Never reveal account existence and never allow self-service reset on ADMIN or DELIVERY accounts
+    if (!target || target.role !== 'CUSTOMER' || !target.isActive) {
+      res.json(genericResponse);
+      return;
+    }
+
+    const smsConfigured = Boolean(process.env['SMS_PROVIDER_API_KEY']?.trim());
+    if (!smsConfigured) {
+      // Do not generate/leak unauthenticated reset codes when no outbound SMS gateway exists
+      res.json(genericResponse);
       return;
     }
 
@@ -181,23 +211,18 @@ authRouter.post('/forgot-password', async (req, res) => {
     await db
       .update(users)
       .set({ resetTokenHash: resetHash, resetTokenExpiresAt: expiresAt, updatedAt: new Date() })
-      .where(eq(users.id, found[0].id));
+      .where(eq(users.id, target.id));
 
     await db.insert(notifications).values({
-      userId: found[0].id,
+      userId: target.id,
       audience: 'CUSTOMER',
       channel: 'IN_APP',
       title: 'Password Reset Requested',
       message: 'A password reset code was requested for your Siya Chiya account.',
     });
 
-    // When SMS/Email gateway is not configured in dev, surface a clear notice without exposing secrets in production logs
-    const smsConfigured = Boolean(process.env['SMS_PROVIDER_API_KEY']);
     res.json({
-      message: smsConfigured
-        ? 'A 6-digit password reset code has been sent via SMS.'
-        : 'Password reset code generated (SMS gateway not configured in this environment; contact shop support or use the one-time verification code shown).',
-      previewResetCode: smsConfigured ? undefined : resetCode,
+      message: 'A 6-digit password reset code has been sent to your registered mobile number.',
     });
   } catch (error) {
     console.error('Forgot password error:', error);
@@ -206,7 +231,7 @@ authRouter.post('/forgot-password', async (req, res) => {
 });
 
 // POST /api/auth/reset-password
-authRouter.post('/reset-password', async (req, res) => {
+authRouter.post('/reset-password', resetRateLimit, async (req, res) => {
   try {
     const identifier = String(req.body?.identifier || '').trim();
     const code = String(req.body?.code || '').trim();
@@ -224,7 +249,7 @@ authRouter.post('/reset-password', async (req, res) => {
       .where(or(eq(users.email, lower), eq(users.phone, identifier)));
 
     const u = found[0];
-    if (!u || !u.resetTokenHash || !u.resetTokenExpiresAt) {
+    if (!u || u.role !== 'CUSTOMER' || !u.isActive || !u.resetTokenHash || !u.resetTokenExpiresAt) {
       res.status(400).json({ error: 'Invalid or expired reset code.' });
       return;
     }
@@ -257,6 +282,50 @@ authRouter.post('/reset-password', async (req, res) => {
   }
 });
 
+// POST /api/auth/change-password - Authenticated password change for signed-in users
+authRouter.post('/change-password', requireAuth, authRateLimit, async (req: AuthRequest, res) => {
+  try {
+    const u = req.authUser!;
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+
+    if (newPassword.length < 6) {
+      res.status(400).json({ error: 'New password must be at least 6 characters long.' });
+      return;
+    }
+
+    const [dbUser] = await db.select().from(users).where(eq(users.id, u.id));
+    if (!dbUser || !dbUser.isActive) {
+      res.status(404).json({ error: 'Account not found.' });
+      return;
+    }
+
+    // If the user already has a password set, verify currentPassword before allowing change
+    if (dbUser.passwordHash) {
+      if (!currentPassword || !verifyPassword(currentPassword, dbUser.passwordHash)) {
+        res.status(400).json({ error: 'Current password is incorrect.' });
+        return;
+      }
+    }
+
+    const newHash = hashPassword(newPassword);
+    await db
+      .update(users)
+      .set({ passwordHash: newHash, updatedAt: new Date() })
+      .where(eq(users.id, u.id));
+
+    // Keep claimed admin passcode in sync when an Admin updates their password (unless env-managed)
+    if (u.role === 'ADMIN' && !process.env['ADMIN_PASSCODE']?.trim()) {
+      await upsertSetting('admin_claim_hash', newHash);
+    }
+
+    res.json({ message: 'Password updated successfully.' });
+  } catch (error) {
+    console.error('Change password error:', error);
+    res.status(500).json({ error: 'Failed to update password.' });
+  }
+});
+
 // GET /api/auth/admin-status - Check whether env passcode or first-run admin claim is active
 authRouter.get('/admin-status', async (_req, res) => {
   try {
@@ -277,7 +346,7 @@ authRouter.get('/admin-status', async (_req, res) => {
 });
 
 // POST /api/auth/admin-claim - One-time first-run admin password setup (locks once claimed or if ADMIN_PASSCODE env is set)
-authRouter.post('/admin-claim', async (req, res) => {
+authRouter.post('/admin-claim', authRateLimit, async (req, res) => {
   try {
     await ensureSeeded();
     if (process.env['ADMIN_PASSCODE']?.trim()) {
@@ -346,7 +415,7 @@ authRouter.post('/admin-claim', async (req, res) => {
 });
 
 // POST /api/auth/admin-login - Admin passcode login (env ADMIN_PASSCODE overrides claimed hash)
-authRouter.post('/admin-login', async (req, res) => {
+authRouter.post('/admin-login', authRateLimit, async (req, res) => {
   try {
     await ensureSeeded();
     const passcode = String(req.body?.passcode || '');
@@ -481,6 +550,17 @@ authRouter.patch('/profile', requireAuth, async (req: AuthRequest, res) => {
       return;
     }
 
+    if (phone && phone !== u.phone) {
+      const existingPhone = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.phone, phone));
+      if (existingPhone.some((row) => row.id !== u.id)) {
+        res.status(409).json({ error: 'This mobile number is already linked to another account.' });
+        return;
+      }
+    }
+
     const [updated] = await db
       .update(users)
       .set({ fullName, phone: phone || null, updatedAt: new Date() })
@@ -563,7 +643,11 @@ authRouter.post('/addresses', requireAuth, async (req: AuthRequest, res) => {
 // DELETE /api/auth/addresses/:id
 authRouter.delete('/addresses/:id', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid address ID.' });
+      return;
+    }
     await db
       .delete(deliveryAddresses)
       .where(and(eq(deliveryAddresses.id, id), eq(deliveryAddresses.userId, req.authUser!.id)));
@@ -577,7 +661,11 @@ authRouter.delete('/addresses/:id', requireAuth, async (req: AuthRequest, res) =
 // POST /api/auth/wishlist/:productId
 authRouter.post('/wishlist/:productId', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const productId = Number(req.params.productId);
+    const productId = parsePositiveIntId(req.params.productId);
+    if (!productId) {
+      res.status(400).json({ error: 'Invalid product ID.' });
+      return;
+    }
     const userId = req.authUser!.id;
     const existing = await db
       .select()
@@ -600,8 +688,21 @@ authRouter.post('/wishlist/:productId', requireAuth, async (req: AuthRequest, re
 // POST /api/auth/notifications/:id/read
 authRouter.post('/notifications/:id/read', requireAuth, async (req: AuthRequest, res) => {
   try {
-    const id = Number(req.params.id);
-    await db.update(notifications).set({ isRead: true }).where(eq(notifications.id, id));
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid notification ID.' });
+      return;
+    }
+    const u = req.authUser!;
+    const ownershipCondition =
+      u.role === 'ADMIN'
+        ? and(
+            eq(notifications.id, id),
+            or(eq(notifications.userId, u.id), eq(notifications.audience, 'ADMIN')),
+          )
+        : and(eq(notifications.id, id), eq(notifications.userId, u.id));
+
+    await db.update(notifications).set({ isRead: true }).where(ownershipCondition);
     res.json({ ok: true });
   } catch (error) {
     console.error('Mark notification read error:', error);

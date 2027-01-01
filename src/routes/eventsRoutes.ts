@@ -4,6 +4,7 @@ import { db } from '../db/index.ts';
 import { deliveryPersonnel, orders } from '../db/schema.ts';
 import { optionalAuth, type AuthRequest } from '../middleware/auth.ts';
 import { subscribeSseClient } from '../lib/realtime.ts';
+import { matchesOrderPhone } from '../utils/pricing.ts';
 
 export const eventsRouter = Router();
 
@@ -67,12 +68,7 @@ eventsRouter.get('/stream', optionalAuth, async (req: AuthRequest, res) => {
           req.authUser.role === 'DELIVERY' ||
           order.userId === req.authUser.id);
       if (!isPrivileged) {
-        const cleanOrderPhone = order.customerPhone.replace(/\D/g, '');
-        const cleanInputPhone = phone.replace(/\D/g, '');
-        if (
-          !cleanInputPhone ||
-          !(cleanOrderPhone === cleanInputPhone || cleanOrderPhone.endsWith(cleanInputPhone.slice(-4)))
-        ) {
+        if (!matchesOrderPhone(order.customerPhone, phone, 'track')) {
           res.status(403).json({ error: 'Phone verification required for live order stream.' });
           return;
         }

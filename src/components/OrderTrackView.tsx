@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   CalendarClock,
@@ -15,7 +15,7 @@ import {
   Truck,
   XCircle,
 } from 'lucide-react';
-import type { Language, OrderRecord, PaymentGatewayInfo } from '../types';
+import type { AuthUser, Language, OrderRecord, PaymentGatewayInfo } from '../types';
 import { canCustomerCancelOrder, formatNpr, ORDER_WORKFLOW_STEPS } from '../utils/pricing';
 import { ORDER_STATUS_LABELS, t } from '../utils/i18n';
 import type { RecentOrderSummary } from '../utils/recentOrders';
@@ -34,7 +34,9 @@ interface OrderTrackViewProps {
   settings?: Record<string, string>;
   recentOrders?: RecentOrderSummary[];
   quickLookupTarget?: RecentOrderSummary | null;
+  user?: AuthUser | null;
   lang: Language;
+  onOrderSynced?: (order: OrderRecord) => void;
   onOrderCancelled?: () => void;
 }
 
@@ -45,7 +47,9 @@ export function OrderTrackView({
   settings,
   recentOrders = [],
   quickLookupTarget,
+  user,
   lang,
+  onOrderSynced,
   onOrderCancelled,
 }: OrderTrackViewProps) {
   const [orderNumberInput, setOrderNumberInput] = useState(
@@ -78,6 +82,8 @@ export function OrderTrackView({
   // 80mm thermal bill modal & share state
   const [showThermalBill, setShowThermalBill] = useState(false);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
+  const autoTrackTriedRef = useRef<string | null>(null);
+  const callbackVerifiedRef = useRef(false);
 
   useEffect(() => {
     if (initialOrder) {
@@ -87,25 +93,76 @@ export function OrderTrackView({
     }
   }, [initialOrder]);
 
-  const fetchOrder = useCallback(async (num: string, phone: string, silent = false) => {
-    if (!num.trim()) return;
-    if (!silent) {
-      setLoading(true);
-      setError(null);
-    }
-    try {
-      const res = await apiRequest<{ order: OrderRecord }>(
-        `/api/orders/track?orderNumber=${encodeURIComponent(num.trim())}&phone=${encodeURIComponent(phone.trim())}`,
-      );
-      setOrder(res.order);
-    } catch (err) {
+  const fetchOrder = useCallback(
+    async (num: string, phone: string, silent = false) => {
+      if (!num.trim()) return;
       if (!silent) {
-        setError(err instanceof Error ? err.message : 'Unable to locate order.');
+        setLoading(true);
+        setError(null);
       }
-    } finally {
-      if (!silent) setLoading(false);
+      try {
+        const res = await apiRequest<{ order: OrderRecord }>(
+          `/api/orders/track?orderNumber=${encodeURIComponent(num.trim())}&phone=${encodeURIComponent(phone.trim())}`,
+        );
+        setOrder(res.order);
+        onOrderSynced?.(res.order);
+      } catch (err) {
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Unable to locate order.');
+        }
+      } finally {
+        if (!silent) setLoading(false);
+      }
+    },
+    [onOrderSynced],
+  );
+
+  // Auto-load ?track=SC-... when signed in or matched in this browser's recentOrders, and auto-verify eSewa/Khalti callbacks
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const trackParam = params.get('track')?.trim().toUpperCase();
+    if (!trackParam) return;
+
+    const localMatch = recentOrders.find((r) => r.orderNumber === trackParam);
+    const autoPhone = localMatch?.customerPhone || '';
+    const canAutoLoad = Boolean(user || autoPhone);
+    const attemptKey = `${trackParam}:${user?.id ?? 'guest'}:${autoPhone}`;
+
+    if (canAutoLoad && autoTrackTriedRef.current !== attemptKey) {
+      autoTrackTriedRef.current = attemptKey;
+      setOrderNumberInput(trackParam);
+      if (autoPhone) setPhoneInput(autoPhone);
+      void fetchOrder(trackParam, autoPhone);
     }
-  }, []);
+
+    const isEsewaCallback = params.get('esewa') === 'callback';
+    const isKhaltiCallback = params.get('khalti') === 'callback';
+    const isEsewaFailed = params.get('esewa') === 'failed';
+    const pidx = params.get('pidx') || undefined;
+
+    if (!callbackVerifiedRef.current && isEsewaFailed) {
+      callbackVerifiedRef.current = true;
+      setVerifyMsg('eSewa payment was cancelled or failed. You can retry payment or submit a reference ID below.');
+    } else if (!callbackVerifiedRef.current && (isEsewaCallback || isKhaltiCallback)) {
+      callbackVerifiedRef.current = true;
+      apiRequest<{ verified: boolean; status: string; error?: string }>(
+        `/api/orders/${encodeURIComponent(trackParam)}/verify-payment`,
+        { method: 'POST', body: JSON.stringify(pidx ? { pidx } : {}) },
+      )
+        .then((res) => {
+          if (res.verified) {
+            setVerifyMsg('Payment verified successfully with payment gateway!');
+            if (canAutoLoad) void fetchOrder(trackParam, autoPhone, true);
+          } else {
+            setVerifyMsg(res.error || `Payment status: ${res.status}`);
+          }
+        })
+        .catch((err) => {
+          setVerifyMsg(err instanceof Error ? err.message : 'Unable to verify gateway callback.');
+        });
+    }
+  }, [user, recentOrders, fetchOrder]);
 
   // Real-time SSE live tracking for active orders (zero polling!)
   const isActiveOrder = Boolean(

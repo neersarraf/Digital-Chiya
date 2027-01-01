@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   codSettlements,
@@ -14,7 +14,11 @@ import {
 } from '../db/schema.ts';
 import { requireRole, type AuthRequest } from '../middleware/auth.ts';
 import { emitRealtimeEvent } from '../lib/realtime.ts';
-import { canTransitionOrderStatus, type OrderStatus } from '../utils/pricing.ts';
+import {
+  canTransitionOrderStatus,
+  parsePositiveIntId,
+  type OrderStatus,
+} from '../utils/pricing.ts';
 import {
   calculateRiderPeriodPayroll,
   sanitizeCompensationPlan,
@@ -145,7 +149,11 @@ deliveryRouter.get('/assigned', async (req: AuthRequest, res) => {
 // PATCH /api/delivery/orders/:orderId/status - Delivery personnel updates delivery progress
 deliveryRouter.patch('/orders/:orderId/status', async (req: AuthRequest, res) => {
   try {
-    const orderId = Number(req.params.orderId);
+    const orderId = parsePositiveIntId(req.params.orderId);
+    if (!orderId) {
+      res.status(400).json({ error: 'Invalid order ID.' });
+      return;
+    }
     const nextStatus = String(req.body?.status || '').toUpperCase() as OrderStatus;
     const deliveryNotes = String(req.body?.deliveryNotes || '').trim();
 
@@ -195,73 +203,102 @@ deliveryRouter.patch('/orders/:orderId/status', async (req: AuthRequest, res) =>
       return;
     }
 
+    // Idempotent no-op if already in target status (only save notes if provided)
+    if (order.status === nextStatus) {
+      if (deliveryNotes) {
+        await db
+          .update(deliveryAssignments)
+          .set({ deliveryNotes })
+          .where(eq(deliveryAssignments.id, assignment.id));
+      }
+      res.json({ ok: true, status: nextStatus });
+      return;
+    }
+
     const now = new Date();
     const orderUpdate: Record<string, unknown> = {
       status: nextStatus,
       updatedAt: now,
     };
-
-    // If Cash on Delivery is delivered, mark payment as PAID upon confirmed cash receipt
     if (nextStatus === 'DELIVERED' && order.paymentMethod === 'COD') {
       orderUpdate.paymentStatus = 'PAID';
-      await db
-        .update(payments)
-        .set({ status: 'PAID', verifiedAt: now, updatedAt: now })
-        .where(eq(payments.orderId, orderId));
     }
 
-    await db.update(orders).set(orderUpdate).where(eq(orders.id, orderId));
+    const transitioned = await db.transaction(async (tx) => {
+      const [updatedOrder] = await tx
+        .update(orders)
+        .set(orderUpdate)
+        .where(and(eq(orders.id, orderId), eq(orders.status, order.status)))
+        .returning({ id: orders.id });
 
-    await db
-      .update(deliveryAssignments)
-      .set({
-        status: nextStatus,
-        deliveryNotes: deliveryNotes || assignment.deliveryNotes,
-        pickedUpAt: nextStatus === 'OUT_FOR_DELIVERY' ? now : assignment.pickedUpAt,
-        deliveredAt: nextStatus === 'DELIVERED' ? now : assignment.deliveredAt,
-      })
-      .where(eq(deliveryAssignments.id, assignment.id));
+      if (!updatedOrder) {
+        return false;
+      }
 
-    if (nextStatus === 'DELIVERED') {
-      await db
-        .update(deliveryPersonnel)
-        .set({ totalDeliveries: sql`${deliveryPersonnel.totalDeliveries} + 1` })
-        .where(eq(deliveryPersonnel.id, assignment.deliveryPersonnelId));
+      if (nextStatus === 'DELIVERED' && order.paymentMethod === 'COD') {
+        await tx
+          .update(payments)
+          .set({ status: 'PAID', verifiedAt: now, updatedAt: now })
+          .where(eq(payments.orderId, orderId));
+      }
+
+      await tx
+        .update(deliveryAssignments)
+        .set({
+          status: nextStatus,
+          deliveryNotes: deliveryNotes || assignment.deliveryNotes,
+          pickedUpAt: nextStatus === 'OUT_FOR_DELIVERY' ? now : assignment.pickedUpAt,
+          deliveredAt: nextStatus === 'DELIVERED' ? now : assignment.deliveredAt,
+        })
+        .where(eq(deliveryAssignments.id, assignment.id));
+
+      if (nextStatus === 'DELIVERED') {
+        await tx
+          .update(deliveryPersonnel)
+          .set({ totalDeliveries: sql`${deliveryPersonnel.totalDeliveries} + 1` })
+          .where(eq(deliveryPersonnel.id, assignment.deliveryPersonnelId));
+      }
+
+      const statusLabel = nextStatus.replace(/_/g, ' ').toLowerCase();
+      await tx.insert(notifications).values([
+        {
+          audience: 'ADMIN',
+          orderId,
+          channel: 'IN_APP',
+          title: `Delivery Update: ${order.orderNumber}`,
+          message: `Order ${order.orderNumber} is now ${statusLabel}.`,
+        },
+        ...(order.userId
+          ? [
+              {
+                userId: order.userId,
+                audience: 'CUSTOMER',
+                orderId,
+                channel: 'IN_APP',
+                title:
+                  nextStatus === 'OUT_FOR_DELIVERY'
+                    ? `Your Chiya is Out for Delivery!`
+                    : nextStatus === 'DELIVERED'
+                      ? `Order ${order.orderNumber} Delivered`
+                      : `Delivery Attempt Failed`,
+                message:
+                  nextStatus === 'OUT_FOR_DELIVERY'
+                    ? `Our Birgunj delivery rider has picked up order ${order.orderNumber} and is on the way.`
+                    : nextStatus === 'DELIVERED'
+                      ? `Enjoy your fresh Siya Chiya! Thank you for ordering.`
+                      : `Delivery could not be completed. ${deliveryNotes || 'Please contact Siya Chiya support.'}`,
+              },
+            ]
+          : []),
+      ]);
+
+      return true;
+    });
+
+    if (!transitioned) {
+      res.status(409).json({ error: 'Order status was updated by another request. Please refresh.' });
+      return;
     }
-
-    // Notify customer & admin
-    const statusLabel = nextStatus.replace(/_/g, ' ').toLowerCase();
-    await db.insert(notifications).values([
-      {
-        audience: 'ADMIN',
-        orderId,
-        channel: 'IN_APP',
-        title: `Delivery Update: ${order.orderNumber}`,
-        message: `Order ${order.orderNumber} is now ${statusLabel}.`,
-      },
-      ...(order.userId
-        ? [
-            {
-              userId: order.userId,
-              audience: 'CUSTOMER',
-              orderId,
-              channel: 'IN_APP',
-              title:
-                nextStatus === 'OUT_FOR_DELIVERY'
-                  ? `Your Chiya is Out for Delivery!`
-                  : nextStatus === 'DELIVERED'
-                    ? `Order ${order.orderNumber} Delivered`
-                    : `Delivery Attempt Failed`,
-              message:
-                nextStatus === 'OUT_FOR_DELIVERY'
-                  ? `Our Birgunj delivery rider has picked up order ${order.orderNumber} and is on the way.`
-                  : nextStatus === 'DELIVERED'
-                    ? `Enjoy your fresh Siya Chiya! Thank you for ordering.`
-                    : `Delivery could not be completed. ${deliveryNotes || 'Please contact Siya Chiya support.'}`,
-            },
-          ]
-        : []),
-    ]);
 
     emitRealtimeEvent(
       ['admin', `order:${order.orderNumber}`, `delivery:${assignment.deliveryPersonnelId}`, 'delivery:all'],

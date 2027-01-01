@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Minus, Plus, SlidersHorizontal, Tag, Trash2, X, ShoppingBag } from 'lucide-react';
-import type { CartItem, DeliveryZone, Language } from '../types';
-import { calculateDeliveryCharge, formatNpr } from '../utils/pricing';
+import type { AppliedCoupon, CartItem, DeliveryZone, Language } from '../types';
+import { calculateCouponDiscount, calculateDeliveryCharge, formatNpr } from '../utils/pricing';
 import { t } from '../utils/i18n';
 import { apiRequest } from '../lib/api';
 import { SafeImage } from './SafeImage';
@@ -12,8 +12,9 @@ interface CartDrawerProps {
   zones: DeliveryZone[];
   selectedZoneId: number | null;
   onSelectZone: (zoneId: number) => void;
-  appliedCoupon: { code: string; discountNpr: number; description: string } | null;
-  onApplyCoupon: (coupon: { code: string; discountNpr: number; description: string } | null) => void;
+  appliedCoupon: AppliedCoupon | null;
+  onApplyCoupon: (coupon: AppliedCoupon | null) => void;
+  customerPhone?: string;
   lang: Language;
   onClose: () => void;
   onUpdateQty: (cartKey: string, delta: number) => void;
@@ -31,6 +32,7 @@ export function CartDrawer({
   onSelectZone,
   appliedCoupon,
   onApplyCoupon,
+  customerPhone,
   lang,
   onClose,
   onUpdateQty,
@@ -46,7 +48,25 @@ export function CartDrawer({
   if (!open) return null;
 
   const subtotalNpr = items.reduce((s, i) => s + i.unitPriceNpr * i.quantity, 0);
-  const discountNpr = appliedCoupon ? Math.min(appliedCoupon.discountNpr, subtotalNpr) : 0;
+  const liveCouponEval = appliedCoupon
+    ? calculateCouponDiscount(subtotalNpr, {
+        code: appliedCoupon.code,
+        discountType: appliedCoupon.discountType ?? 'FIXED',
+        discountValue: appliedCoupon.discountValue ?? appliedCoupon.discountNpr,
+        minOrderNpr: appliedCoupon.minOrderNpr ?? 0,
+        maxDiscountNpr: appliedCoupon.maxDiscountNpr ?? null,
+        firstOrderOnly: appliedCoupon.firstOrderOnly ?? false,
+        expiresAt: null,
+        usageLimit: null,
+        usedCount: 0,
+        isActive: true,
+      })
+    : { valid: true, discountNpr: 0 };
+  const discountNpr = appliedCoupon && liveCouponEval.valid ? liveCouponEval.discountNpr : 0;
+  const couponMinShortfall =
+    appliedCoupon && !liveCouponEval.valid && (appliedCoupon.minOrderNpr ?? 0) > subtotalNpr
+      ? (appliedCoupon.minOrderNpr ?? 0) - subtotalNpr
+      : 0;
   const activeZone = zones.find((z) => z.id === selectedZoneId) || zones[0] || null;
   const deliveryFee =
     items.length > 0 && activeZone
@@ -60,14 +80,30 @@ export function CartDrawer({
     setCouponLoading(true);
     setCouponError(null);
     try {
-      const res = await apiRequest<{ valid: boolean; code: string; discountNpr: number; description: string }>(
-        '/api/coupons/validate',
-        {
-          method: 'POST',
-          body: JSON.stringify({ code, subtotalNpr }),
-        },
-      );
-      onApplyCoupon({ code: res.code, discountNpr: res.discountNpr, description: res.description });
+      const res = await apiRequest<{
+        valid: boolean;
+        code: string;
+        discountNpr: number;
+        description: string;
+        discountType?: 'PERCENTAGE' | 'FIXED';
+        discountValue?: number;
+        minOrderNpr?: number;
+        maxDiscountNpr?: number | null;
+        firstOrderOnly?: boolean;
+      }>('/api/coupons/validate', {
+        method: 'POST',
+        body: JSON.stringify({ code, subtotalNpr, customerPhone: customerPhone || undefined }),
+      });
+      onApplyCoupon({
+        code: res.code,
+        discountNpr: res.discountNpr,
+        description: res.description,
+        discountType: res.discountType,
+        discountValue: res.discountValue,
+        minOrderNpr: res.minOrderNpr,
+        maxDiscountNpr: res.maxDiscountNpr,
+        firstOrderOnly: res.firstOrderOnly,
+      });
     } catch (err) {
       setCouponError(err instanceof Error ? err.message : 'Invalid coupon');
       onApplyCoupon(null);
@@ -104,7 +140,7 @@ export function CartDrawer({
               <ShoppingBag className="w-10 h-10 mx-auto text-[#A89684] mb-3" />
               <p className="font-serif text-lg text-[#231710]">{t('bagEmptyTitle', lang)}</p>
               <p className="text-sm text-[#6B584B] mt-1">
-                Explore our fresh Birgunj Masala Chiya, Ilam green teas, and bakery snacks.
+                Add items from the menu to place an order.
               </p>
               <button
                 type="button"
@@ -203,22 +239,17 @@ export function CartDrawer({
                   >
                     {zones.map((z) => (
                       <option key={z.id} value={z.id}>
-                        {z.name} — {formatNpr(z.deliveryChargeNpr)} (Free ≥ {formatNpr(z.freeDeliveryMinOrderNpr)})
+                        {z.name}
                       </option>
                     ))}
                   </select>
-                  {activeZone && deliveryFee > 0 && (
-                    <p className="text-xs text-[#6B584B]">
-                      Add {formatNpr(Math.max(0, activeZone.freeDeliveryMinOrderNpr - (subtotalNpr - discountNpr)))} more for free delivery to {activeZone.name}.
-                    </p>
-                  )}
                 </div>
               )}
 
               {/* Promo Coupon */}
               <div className="bg-white rounded-xl border border-[#E6DEC8] p-4">
                 <label htmlFor="cart-coupon-input" className="block text-xs font-semibold text-[#231710] mb-2">
-                  Promo Code (Try FIRST15 or CHIYA50)
+                  Promo Code
                 </label>
                 <div className="flex gap-2">
                   <div className="relative flex-1">
@@ -243,17 +274,23 @@ export function CartDrawer({
                 </div>
                 {couponError && <p className="text-xs text-[#9E3A2F] mt-2">{couponError}</p>}
                 {appliedCoupon && (
-                  <div className="flex items-center justify-between text-xs text-[#2D5A3D] mt-2">
-                    <span>
-                      Applied <strong>{appliedCoupon.code}</strong> (−{formatNpr(discountNpr)})
-                    </span>
+                  <div className="flex items-center justify-between text-xs mt-2 gap-2">
+                    {couponMinShortfall > 0 ? (
+                      <span className="text-[#9E5A14]">
+                        Add {formatNpr(couponMinShortfall)} more to use <strong>{appliedCoupon.code}</strong>
+                      </span>
+                    ) : (
+                      <span className="text-[#2D5A3D]">
+                        Applied <strong>{appliedCoupon.code}</strong> (−{formatNpr(discountNpr)})
+                      </span>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
                         onApplyCoupon(null);
                         setCouponInput('');
                       }}
-                      className="underline text-[#6B584B]"
+                      className="underline text-[#6B584B] shrink-0"
                     >
                       Remove
                     </button>
@@ -280,14 +317,14 @@ export function CartDrawer({
                   <span className="font-mono tabular-nums">−{formatNpr(discountNpr)}</span>
                 </div>
               )}
-              <div className="flex justify-between text-[#6B584B]">
-                <span>
-                  {t('deliveryCharge', lang)} ({activeZone?.name || 'Birgunj'})
-                </span>
-                <span className="font-mono tabular-nums">
-                  {deliveryFee === 0 ? t('free', lang) : formatNpr(deliveryFee)}
-                </span>
-              </div>
+              {deliveryFee > 0 && (
+                <div className="flex justify-between text-[#6B584B]">
+                  <span>
+                    {t('deliveryCharge', lang)} ({activeZone?.name || 'Birgunj'})
+                  </span>
+                  <span className="font-mono tabular-nums">{formatNpr(deliveryFee)}</span>
+                </div>
+              )}
               <div className="flex justify-between pt-2 border-t border-[#E6DEC8] text-base font-semibold text-[#231710]">
                 <span>{t('grandTotal', lang)}</span>
                 <span className="font-mono tabular-nums">{formatNpr(grandTotalNpr)}</span>

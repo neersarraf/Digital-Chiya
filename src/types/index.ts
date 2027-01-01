@@ -84,6 +84,17 @@ export interface ActiveCouponSummary {
   firstOrderOnly: boolean;
 }
 
+export interface AppliedCoupon {
+  code: string;
+  discountNpr: number;
+  description: string;
+  discountType?: 'PERCENTAGE' | 'FIXED';
+  discountValue?: number;
+  minOrderNpr?: number;
+  maxDiscountNpr?: number | null;
+  firstOrderOnly?: boolean;
+}
+
 export interface ReviewItem {
   id: number;
   productId: number;
@@ -163,6 +174,7 @@ export interface OrderItemRecord {
   historicalVariantLabel: string;
   historicalUnitPriceNpr: number;
   customizationsSummary: string;
+  customizationsJson?: string;
   quantity: number;
   lineTotalNpr: number;
 }

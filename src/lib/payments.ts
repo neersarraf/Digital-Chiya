@@ -208,7 +208,10 @@ export async function initiateKhaltiPayment(params: {
 /**
  * Server-side Khalti ePayment v2 lookup verification.
  */
-export async function verifyKhaltiPayment(pidx: string): Promise<{
+export async function verifyKhaltiPayment(
+  pidx: string,
+  expectedAmountNpr?: number,
+): Promise<{
   verified: boolean;
   status: string;
   gatewayRef?: string;
@@ -234,8 +237,23 @@ export async function verifyKhaltiPayment(pidx: string): Promise<{
   if (!res.ok) {
     return { verified: false, status: 'FAILED', error: `Khalti lookup returned ${res.status}` };
   }
-  const data = (await res.json()) as { status?: string; transaction_id?: string };
+  const data = (await res.json()) as {
+    status?: string;
+    transaction_id?: string;
+    total_amount?: number;
+  };
   if (data.status === 'Completed') {
+    if (
+      expectedAmountNpr !== undefined &&
+      Number(data.total_amount) !== Math.round(expectedAmountNpr * 100)
+    ) {
+      return {
+        verified: false,
+        status: 'FAILED',
+        raw: data,
+        error: 'Khalti paid amount does not match the order total.',
+      };
+    }
     return { verified: true, status: 'PAID', gatewayRef: data.transaction_id, raw: data };
   }
   return { verified: false, status: data.status || 'PENDING', raw: data };

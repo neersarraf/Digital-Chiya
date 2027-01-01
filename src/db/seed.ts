@@ -451,7 +451,7 @@ const INVENTORY_SEED = [
 
 const DEFAULT_SETTINGS: Record<string, string> = {
   business_name: 'Siya Chiya',
-  tagline: 'Every Sip, A Little Happiness.',
+  tagline: '',
   shop_address: 'Adarsh Nagar Main Road, Near Town Hall, Birgunj, Parsa, Madhesh Province, Nepal',
   contact_phone: '+977-9801151000',
   whatsapp_number: '9779801151000',
@@ -462,8 +462,8 @@ const DEFAULT_SETTINGS: Record<string, string> = {
   map_confirmed: 'false',
   facebook_url: 'https://facebook.com/siyachiyabirgunj',
   instagram_url: 'https://instagram.com/siyachiyabirgunj',
-  promo_banner_text: 'Free delivery across central Birgunj on orders above Rs. 350 — Use code FIRST15 for 15% off your first cup.',
-  promo_banner_active: 'true',
+  promo_banner_text: '',
+  promo_banner_active: 'false',
   bank_transfer_details: 'Configure your Siya Chiya bank account number & branch in Admin Settings.',
   fonepay_merchant_label: 'Siya Chiya Birgunj (Configure Fonepay Merchant QR in Admin Settings)',
   sms_enabled: 'false',

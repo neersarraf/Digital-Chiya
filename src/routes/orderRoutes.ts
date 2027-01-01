@@ -1,5 +1,6 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
-import { desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, notInArray, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   coupons,
@@ -7,7 +8,6 @@ import {
   deliveryAssignments,
   deliveryPersonnel,
   deliveryZones,
-  inventory,
   notifications,
   orderItems,
   orders,
@@ -16,7 +16,6 @@ import {
   productCustomizations,
   products,
   productVariants,
-  stockTransactions,
   users,
 } from '../db/schema.ts';
 import { ensureSeeded, getSettingsMap } from '../db/seed.ts';
@@ -30,12 +29,18 @@ import {
 } from '../lib/payments.ts';
 import { emitRealtimeEvent } from '../lib/realtime.ts';
 import {
+  consumeInventoryForOrder,
+  restoreOrderResourcesOnCancel,
+} from '../lib/orderIntegrity.ts';
+import {
   calculateOrderTotals,
   calculateUnitPriceNpr,
   canCustomerCancelOrder,
   formatOrderNumber,
   isSafeHttpOrAssetUrl,
   isValidNepalMobile,
+  matchesOrderPhone,
+  sanitizeSelectedCustomizations,
   type CustomizationDelta,
   type OrderStatus,
   type PaymentMethod,
@@ -160,7 +165,6 @@ orderRouter.post('/', optionalAuth, async (req: AuthRequest, res) => {
       .select()
       .from(productCustomizations)
       .where(eq(productCustomizations.isAvailable, true));
-    const customMap = new Map(dbCustomizations.map((c) => [c.id, c]));
 
     // Build authoritative server-priced line items
     const builtItems: Array<{
@@ -203,18 +207,19 @@ orderRouter.post('/', optionalAuth, async (req: AuthRequest, res) => {
         variantLabel = variant.label;
       }
 
-      const selectedCustoms: CustomizationDelta[] = [];
-      const customIds = Array.isArray(item.customizationIds) ? item.customizationIds : [];
-      for (const cid of customIds) {
-        const c = customMap.get(Number(cid));
-        if (c) {
-          selectedCustoms.push({
-            groupName: c.groupName,
-            optionLabel: c.optionLabel,
-            priceDeltaNpr: c.priceDeltaNpr,
-          });
-        }
-      }
+      const rawCustomIds = Array.isArray(item.customizationIds)
+        ? item.customizationIds.map((cid) => Number(cid))
+        : [];
+      const sanitizedCustoms = sanitizeSelectedCustomizations(
+        prod.id,
+        rawCustomIds,
+        dbCustomizations,
+      );
+      const selectedCustoms: CustomizationDelta[] = sanitizedCustoms.map((c) => ({
+        groupName: c.groupName,
+        optionLabel: c.optionLabel,
+        priceDeltaNpr: c.priceDeltaNpr,
+      }));
 
       const unitPriceNpr = calculateUnitPriceNpr(prod.basePriceNpr, variantDelta, selectedCustoms);
       const lineTotalNpr = unitPriceNpr * qty;
@@ -264,14 +269,17 @@ orderRouter.post('/', optionalAuth, async (req: AuthRequest, res) => {
       couponRecord = foundCoupon;
     }
 
-    // Check first-order eligibility for logged-in user or phone
+    // Check first-order eligibility for logged-in user or phone (excluding cancelled/rejected orders)
     const previousOrders = await db
       .select({ id: orders.id })
       .from(orders)
       .where(
-        req.authUser
-          ? eq(orders.userId, req.authUser.id)
-          : eq(orders.customerPhone, customerPhone),
+        and(
+          req.authUser
+            ? eq(orders.userId, req.authUser.id)
+            : eq(orders.customerPhone, customerPhone),
+          notInArray(orders.status, ['CANCELLED', 'REJECTED']),
+        ),
       )
       .limit(1);
     const isFirstOrder = previousOrders.length === 0;
@@ -330,28 +338,6 @@ orderRouter.post('/', optionalAuth, async (req: AuthRequest, res) => {
       return;
     }
 
-    // Atomically reserve/deduct redeemed loyalty points BEFORE creating order to prevent double-spend
-    if (req.authUser && totals.loyaltyPointsRedeemed > 0) {
-      const deducted = await db
-        .update(customerProfiles)
-        .set({
-          loyaltyPoints: sql`${customerProfiles.loyaltyPoints} - ${totals.loyaltyPointsRedeemed}`,
-          updatedAt: new Date(),
-        })
-        .where(
-          sql`${customerProfiles.userId} = ${req.authUser.id} AND ${customerProfiles.loyaltyPoints} >= ${totals.loyaltyPointsRedeemed}`,
-        )
-        .returning({ id: customerProfiles.id });
-      if (deducted.length === 0) {
-        res.status(400).json({ error: 'Insufficient loyalty points balance. Please refresh and try again.' });
-        return;
-      }
-    }
-
-    // Generate sequential daily Birgunj Order ID (SC-YYYYMMDD-001)
-    const now = new Date();
-    const [{ totalCount }] = await db.select({ totalCount: sql<number>`count(*)::int` }).from(orders);
-    const orderNumber = formatOrderNumber(now, totalCount + 1);
     const initialPaymentStatus = paymentMethod === 'COD' ? 'CASH_ON_DELIVERY' : 'PENDING';
     const busyExtra =
       currentSettings['shop_status'] === 'BUSY'
@@ -359,93 +345,6 @@ orderRouter.post('/', optionalAuth, async (req: AuthRequest, res) => {
         : 0;
     const estimatedDeliveryMinutes = zone.estimatedMinutes + busyExtra;
 
-    // Insert order
-    const [createdOrder] = await db
-      .insert(orders)
-      .values({
-        orderNumber,
-        userId: req.authUser?.id ?? null,
-        isGuest: !req.authUser,
-        customerName,
-        customerPhone,
-        altPhone,
-        deliveryZoneId: zone.id,
-        deliveryAddress,
-        areaTole,
-        landmark,
-        mapLink,
-        deliveryInstructions,
-        subtotalNpr: totals.subtotalNpr,
-        discountNpr: totals.discountNpr,
-        bulkDiscountNpr: totals.bulkDiscountNpr,
-        loyaltyPointsRedeemed: totals.loyaltyPointsRedeemed,
-        loyaltyDiscountNpr: totals.loyaltyDiscountNpr,
-        deliveryChargeNpr: totals.deliveryChargeNpr,
-        grandTotalNpr: totals.grandTotalNpr,
-        couponCode: couponRecord ? couponRecord.code : null,
-        status: 'ORDER_PLACED',
-        paymentMethod,
-        paymentStatus: initialPaymentStatus,
-        estimatedDeliveryMinutes,
-        isScheduled,
-        scheduledFor,
-        isSampleData: false,
-      })
-      .returning();
-
-    // Insert order items with historical snapshots
-    await db.insert(orderItems).values(
-      builtItems.map((i) => ({
-        orderId: createdOrder.id,
-        productId: i.productId,
-        historicalProductName: i.historicalProductName,
-        historicalCategoryName: i.historicalCategoryName,
-        historicalVariantLabel: i.historicalVariantLabel,
-        historicalUnitPriceNpr: i.historicalUnitPriceNpr,
-        customizationsSummary: i.customizationsSummary,
-        customizationsJson: i.customizationsJson,
-        quantity: i.quantity,
-        lineTotalNpr: i.lineTotalNpr,
-      })),
-    );
-
-    // Increment coupon usage
-    if (couponRecord) {
-      await db
-        .update(coupons)
-        .set({ usedCount: couponRecord.usedCount + 1 })
-        .where(eq(coupons.id, couponRecord.id));
-    }
-
-    // Create payment transaction record
-    const transactionRef = generateTransactionRef(orderNumber, paymentMethod);
-    const [paymentRecord] = await db
-      .insert(payments)
-      .values({
-        orderId: createdOrder.id,
-        method: paymentMethod,
-        status: initialPaymentStatus,
-        amountNpr: totals.grandTotalNpr,
-        transactionRef,
-        gatewayTransactionId: customerPaymentRef || null,
-      })
-      .returning();
-
-    // Award loyalty points (1 point per Rs. 20 spent) for registered customers
-    if (req.authUser) {
-      const earnedPoints = Math.floor(totals.grandTotalNpr / 20);
-      if (earnedPoints > 0) {
-        await db
-          .update(customerProfiles)
-          .set({
-            loyaltyPoints: sql`${customerProfiles.loyaltyPoints} + ${earnedPoints}`,
-            updatedAt: new Date(),
-          })
-          .where(eq(customerProfiles.userId, req.authUser.id));
-      }
-    }
-
-    // Automatic inventory consumption for beverage cups & kulhads
     const totalBeverageCups = builtItems
       .filter((i) => i.isBeverage)
       .reduce((sum, i) => sum + i.quantity, 0);
@@ -453,64 +352,183 @@ orderRouter.post('/', optionalAuth, async (req: AuthRequest, res) => {
       .filter((i) => i.usesKulhad)
       .reduce((sum, i) => sum + i.quantity, 0);
 
-    if (totalBeverageCups > 0 || totalKulhads > 0) {
-      const invRows = await db.select().from(inventory);
-      for (const item of invRows) {
-        let consumed = 0;
-        if (item.appliesToAllBeverages && item.consumptionPerCup > 0 && totalBeverageCups > 0) {
-          consumed = item.consumptionPerCup * totalBeverageCups;
-        } else if (item.name.toLowerCase().includes('kulhad') && totalKulhads > 0) {
-          consumed = totalKulhads;
-        }
-        if (consumed > 0) {
-          const newStock = Math.max(0, Number((item.currentStock - consumed).toFixed(2)));
-          await db
-            .update(inventory)
-            .set({ currentStock: newStock, updatedAt: new Date() })
-            .where(eq(inventory.id, item.id));
-          await db.insert(stockTransactions).values({
-            inventoryId: item.id,
-            orderId: createdOrder.id,
-            changeAmount: -consumed,
-            transactionType: 'ORDER_CONSUMPTION',
-            notes: `Consumed for order ${orderNumber}`,
-          });
+    // Execute all state mutations atomically in a single PostgreSQL transaction
+    let txResult: {
+      createdOrder: typeof orders.$inferSelect;
+      paymentRecord: typeof payments.$inferSelect;
+      orderNumber: string;
+      transactionRef: string;
+    };
 
-          if (newStock <= item.lowStockThreshold) {
-            await db.insert(notifications).values({
-              audience: 'ADMIN',
-              orderId: createdOrder.id,
-              channel: 'IN_APP',
-              title: `Low Stock Alert: ${item.name}`,
-              message: `${item.name} dropped to ${newStock} ${item.unit} (threshold: ${item.lowStockThreshold} ${item.unit}).`,
-            });
+    try {
+      txResult = await db.transaction(async (tx) => {
+        // 1. Atomically reserve/deduct redeemed loyalty points
+        if (req.authUser && totals.loyaltyPointsRedeemed > 0) {
+          const deducted = await tx
+            .update(customerProfiles)
+            .set({
+              loyaltyPoints: sql`${customerProfiles.loyaltyPoints} - ${totals.loyaltyPointsRedeemed}`,
+              updatedAt: new Date(),
+            })
+            .where(
+              sql`${customerProfiles.userId} = ${req.authUser.id} AND ${customerProfiles.loyaltyPoints} >= ${totals.loyaltyPointsRedeemed}`,
+            )
+            .returning({ id: customerProfiles.id });
+          if (deducted.length === 0) {
+            throw new Error('TX_USER_ERROR:Insufficient loyalty points balance. Please refresh and try again.');
           }
         }
+
+        // 2. Atomically increment coupon usage respecting usageLimit
+        if (couponRecord) {
+          const updatedCoupon = await tx
+            .update(coupons)
+            .set({ usedCount: sql`${coupons.usedCount} + 1` })
+            .where(
+              sql`${coupons.id} = ${couponRecord.id} AND ${coupons.isActive} = true AND (${coupons.usageLimit} IS NULL OR ${coupons.usedCount} < ${coupons.usageLimit})`,
+            )
+            .returning({ id: coupons.id });
+          if (updatedCoupon.length === 0) {
+            throw new Error('TX_USER_ERROR:This coupon has reached its usage limit or is no longer active.');
+          }
+        }
+
+        // 3. Generate collision-proof sequential Order ID based on MAX(id)
+        const now = new Date();
+        const [{ maxId }] = await tx
+          .select({ maxId: sql<number>`COALESCE(MAX(${orders.id}), 0)::int` })
+          .from(orders);
+        let orderNumber = formatOrderNumber(now, maxId + 1);
+        const existingNum = await tx
+          .select({ id: orders.id })
+          .from(orders)
+          .where(eq(orders.orderNumber, orderNumber))
+          .limit(1);
+        if (existingNum.length > 0) {
+          const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
+          orderNumber = `${orderNumber}-${suffix}`;
+        }
+
+        // 4. Insert order
+        const [createdOrder] = await tx
+          .insert(orders)
+          .values({
+            orderNumber,
+            userId: req.authUser?.id ?? null,
+            isGuest: !req.authUser,
+            customerName,
+            customerPhone,
+            altPhone,
+            deliveryZoneId: zone.id,
+            deliveryAddress,
+            areaTole,
+            landmark,
+            mapLink,
+            deliveryInstructions,
+            subtotalNpr: totals.subtotalNpr,
+            discountNpr: totals.discountNpr,
+            bulkDiscountNpr: totals.bulkDiscountNpr,
+            loyaltyPointsRedeemed: totals.loyaltyPointsRedeemed,
+            loyaltyDiscountNpr: totals.loyaltyDiscountNpr,
+            deliveryChargeNpr: totals.deliveryChargeNpr,
+            grandTotalNpr: totals.grandTotalNpr,
+            couponCode: couponRecord ? couponRecord.code : null,
+            status: 'ORDER_PLACED',
+            paymentMethod,
+            paymentStatus: initialPaymentStatus,
+            estimatedDeliveryMinutes,
+            isScheduled,
+            scheduledFor,
+            isSampleData: false,
+          })
+          .returning();
+
+        // 5. Insert order items with historical snapshots
+        await tx.insert(orderItems).values(
+          builtItems.map((i) => ({
+            orderId: createdOrder.id,
+            productId: i.productId,
+            historicalProductName: i.historicalProductName,
+            historicalCategoryName: i.historicalCategoryName,
+            historicalVariantLabel: i.historicalVariantLabel,
+            historicalUnitPriceNpr: i.historicalUnitPriceNpr,
+            customizationsSummary: i.customizationsSummary,
+            customizationsJson: i.customizationsJson,
+            quantity: i.quantity,
+            lineTotalNpr: i.lineTotalNpr,
+          })),
+        );
+
+        // 6. Create payment transaction record
+        const transactionRef = generateTransactionRef(orderNumber, paymentMethod);
+        const [paymentRecord] = await tx
+          .insert(payments)
+          .values({
+            orderId: createdOrder.id,
+            method: paymentMethod,
+            status: initialPaymentStatus,
+            amountNpr: totals.grandTotalNpr,
+            transactionRef,
+            gatewayTransactionId: customerPaymentRef || null,
+          })
+          .returning();
+
+        // 7. Award loyalty points (1 point per Rs. 20 spent) for registered customers
+        if (req.authUser) {
+          const earnedPoints = Math.floor(totals.grandTotalNpr / 20);
+          if (earnedPoints > 0) {
+            await tx
+              .update(customerProfiles)
+              .set({
+                loyaltyPoints: sql`${customerProfiles.loyaltyPoints} + ${earnedPoints}`,
+                updatedAt: new Date(),
+              })
+              .where(eq(customerProfiles.userId, req.authUser.id));
+          }
+        }
+
+        // 8. Automatic inventory consumption for beverage cups & kulhads
+        await consumeInventoryForOrder(tx, {
+          orderId: createdOrder.id,
+          orderNumber,
+          totalBeverageCups,
+          totalKulhads,
+        });
+
+        // 9. Notifications for Admin and Customer
+        await tx.insert(notifications).values([
+          {
+            audience: 'ADMIN',
+            orderId: createdOrder.id,
+            channel: 'IN_APP',
+            title: `New Order ${orderNumber}`,
+            message: `${customerName} (${zone.name}) ordered Rs. ${totals.grandTotalNpr} via ${paymentMethod}.`,
+          },
+          ...(req.authUser
+            ? [
+                {
+                  userId: req.authUser.id,
+                  audience: 'CUSTOMER',
+                  orderId: createdOrder.id,
+                  channel: 'IN_APP',
+                  title: `Order Placed: ${orderNumber}`,
+                  message: `Your Siya Chiya order (Rs. ${totals.grandTotalNpr}) has been received. Estimated delivery to ${zone.name}: ${estimatedDeliveryMinutes} mins.`,
+                },
+              ]
+            : []),
+        ]);
+
+        return { createdOrder, paymentRecord, orderNumber, transactionRef };
+      });
+    } catch (txErr) {
+      if (txErr instanceof Error && txErr.message.startsWith('TX_USER_ERROR:')) {
+        res.status(400).json({ error: txErr.message.replace('TX_USER_ERROR:', '') });
+        return;
       }
+      throw txErr;
     }
 
-    // Notifications for Admin and Customer
-    await db.insert(notifications).values([
-      {
-        audience: 'ADMIN',
-        orderId: createdOrder.id,
-        channel: 'IN_APP',
-        title: `New Order ${orderNumber}`,
-        message: `${customerName} (${zone.name}) ordered Rs. ${totals.grandTotalNpr} via ${paymentMethod}.`,
-      },
-      ...(req.authUser
-        ? [
-            {
-              userId: req.authUser.id,
-              audience: 'CUSTOMER',
-              orderId: createdOrder.id,
-              channel: 'IN_APP',
-              title: `Order Placed: ${orderNumber}`,
-              message: `Your Siya Chiya order (Rs. ${totals.grandTotalNpr}) has been received. Estimated delivery to ${zone.name}: ${zone.estimatedMinutes} mins.`,
-            },
-          ]
-        : []),
-    ]);
+    const { createdOrder, paymentRecord, orderNumber, transactionRef } = txResult;
 
     // Real Payment Gateway Initiation (never simulates paid!)
     const settings = await getSettingsMap();
@@ -618,13 +636,17 @@ orderRouter.get('/track', optionalAuth, async (req: AuthRequest, res) => {
       return;
     }
 
-    // Privacy check: allow owner, ADMIN, DELIVERY, or matching phone number (last 4 digits or full)
-    const isPrivileged = req.authUser && (req.authUser.role === 'ADMIN' || req.authUser.role === 'DELIVERY' || order.userId === req.authUser.id);
+    // Privacy check: allow owner, ADMIN, DELIVERY, or matching phone number (min 4 digits or full normalized match)
+    const isPrivileged =
+      req.authUser &&
+      (req.authUser.role === 'ADMIN' ||
+        req.authUser.role === 'DELIVERY' ||
+        order.userId === req.authUser.id);
     if (!isPrivileged) {
-      const cleanOrderPhone = order.customerPhone.replace(/\D/g, '');
-      const cleanInputPhone = phone.replace(/\D/g, '');
-      if (!cleanInputPhone || !(cleanOrderPhone === cleanInputPhone || cleanOrderPhone.endsWith(cleanInputPhone.slice(-4)))) {
-        res.status(403).json({ error: 'Enter the mobile number used for this order to view tracking details.' });
+      if (!matchesOrderPhone(order.customerPhone, phone, 'track')) {
+        res.status(403).json({
+          error: 'Enter your registered mobile number (or exact last 4 digits) to view tracking details.',
+        });
         return;
       }
     }
@@ -729,6 +751,11 @@ orderRouter.post('/:orderNumber/verify-payment', optionalAuth, async (req: AuthR
       return;
     }
 
+    if (payment.status === 'PAID') {
+      res.json({ verified: true, status: 'PAID', gatewayRef: payment.gatewayTransactionId ?? undefined });
+      return;
+    }
+
     let result: { verified: boolean; status: string; gatewayRef?: string; raw?: unknown; error?: string } = {
       verified: false,
       status: payment.status,
@@ -741,12 +768,18 @@ orderRouter.post('/:orderNumber/verify-payment', optionalAuth, async (req: AuthR
         totalAmountNpr: payment.amountNpr,
       });
     } else if (payment.method === 'KHALTI') {
-      const pidx = String(req.body?.pidx || payment.gatewayTransactionId || '');
-      if (!pidx) {
-        res.status(400).json({ error: 'Khalti pidx reference is required for verification.' });
+      // Lock verification to the server-initiated pidx to prevent cross-order pidx replay
+      const storedPidx = String(payment.gatewayTransactionId || '').trim();
+      const suppliedPidx = String(req.body?.pidx || '').trim();
+      if (!storedPidx) {
+        res.status(400).json({ error: 'No server-initiated Khalti session exists for this order.' });
         return;
       }
-      result = await verifyKhaltiPayment(pidx);
+      if (suppliedPidx && suppliedPidx !== storedPidx) {
+        res.status(403).json({ error: 'Khalti payment reference does not match this order.' });
+        return;
+      }
+      result = await verifyKhaltiPayment(storedPidx, payment.amountNpr);
     }
 
     if (result.verified) {
@@ -804,13 +837,10 @@ orderRouter.post('/:orderNumber/payment-proof', optionalAuth, async (req: AuthRe
       req.authUser &&
       (req.authUser.role === 'ADMIN' || order.userId === req.authUser.id);
     if (!isPrivileged) {
-      const cleanOrderPhone = order.customerPhone.replace(/\D/g, '');
-      const cleanInputPhone = phone.replace(/\D/g, '');
-      if (
-        !cleanInputPhone ||
-        !(cleanOrderPhone === cleanInputPhone || cleanOrderPhone.endsWith(cleanInputPhone.slice(-4)))
-      ) {
-        res.status(403).json({ error: 'Phone verification failed for this order.' });
+      if (!matchesOrderPhone(order.customerPhone, phone, 'mutate')) {
+        res.status(403).json({
+          error: 'Enter the full mobile number used for this order to submit payment reference.',
+        });
         return;
       }
     }
@@ -874,13 +904,10 @@ orderRouter.post('/:orderNumber/cancel', optionalAuth, async (req: AuthRequest, 
       req.authUser &&
       (req.authUser.role === 'ADMIN' || order.userId === req.authUser.id);
     if (!isPrivileged) {
-      const cleanOrderPhone = order.customerPhone.replace(/\D/g, '');
-      const cleanInputPhone = phone.replace(/\D/g, '');
-      if (
-        !cleanInputPhone ||
-        !(cleanOrderPhone === cleanInputPhone || cleanOrderPhone.endsWith(cleanInputPhone.slice(-4)))
-      ) {
-        res.status(403).json({ error: 'Phone verification failed for this order.' });
+      if (!matchesOrderPhone(order.customerPhone, phone, 'mutate')) {
+        res.status(403).json({
+          error: 'Enter the full mobile number used for this order to cancel it.',
+        });
         return;
       }
     }
@@ -893,64 +920,47 @@ orderRouter.post('/:orderNumber/cancel', optionalAuth, async (req: AuthRequest, 
       return;
     }
 
-    const [updated] = await db
-      .update(orders)
-      .set({
-        status: 'CANCELLED',
-        cancelledReason: reason,
-        cancelledBy: req.authUser?.role === 'ADMIN' ? 'ADMIN' : 'CUSTOMER',
-        updatedAt: new Date(),
-      })
-      .where(eq(orders.id, order.id))
-      .returning();
+    const updated = await db.transaction(async (tx) => {
+      // Atomic conditional update guarantees stock/loyalty/coupon restoration runs at most once
+      const [cancelled] = await tx
+        .update(orders)
+        .set({
+          status: 'CANCELLED',
+          cancelledReason: reason,
+          cancelledBy: req.authUser?.role === 'ADMIN' ? 'ADMIN' : 'CUSTOMER',
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(orders.id, order.id),
+            inArray(orders.status, ['ORDER_PLACED', 'ORDER_CONFIRMED']),
+          ),
+        )
+        .returning();
 
-    // Restore consumed inventory stock for this order
-    const consumedTx = await db
-      .select()
-      .from(stockTransactions)
-      .where(eq(stockTransactions.orderId, order.id));
-    for (const tx of consumedTx) {
-      if (tx.transactionType === 'ORDER_CONSUMPTION' && tx.changeAmount < 0) {
-        const restoreQty = Math.abs(tx.changeAmount);
-        await db
-          .update(inventory)
-          .set({
-            currentStock: sql`${inventory.currentStock} + ${restoreQty}`,
-            updatedAt: new Date(),
-          })
-          .where(eq(inventory.id, tx.inventoryId));
-        await db.insert(stockTransactions).values({
-          inventoryId: tx.inventoryId,
-          orderId: order.id,
-          changeAmount: restoreQty,
-          transactionType: 'RESTOCK',
-          notes: `Restored from cancelled order ${order.orderNumber}`,
-        });
+      if (!cancelled) {
+        return null;
       }
-    }
 
-    // Refund redeemed loyalty points (and reverse earned points safely)
-    if (order.userId) {
-      const earnedPoints = Math.floor(order.grandTotalNpr / 20);
-      const netDelta = (order.loyaltyPointsRedeemed || 0) - earnedPoints;
-      if (netDelta !== 0) {
-        await db
-          .update(customerProfiles)
-          .set({
-            loyaltyPoints: sql`GREATEST(0, ${customerProfiles.loyaltyPoints} + ${netDelta})`,
-            updatedAt: new Date(),
-          })
-          .where(eq(customerProfiles.userId, order.userId));
-      }
-    }
+      await restoreOrderResourcesOnCancel(tx, cancelled);
 
-    await db.insert(notifications).values({
-      audience: 'ADMIN',
-      orderId: order.id,
-      channel: 'IN_APP',
-      title: `Order Cancelled: ${order.orderNumber}`,
-      message: `${order.customerName} cancelled order before preparation. Reason: ${reason}`,
+      await tx.insert(notifications).values({
+        audience: 'ADMIN',
+        orderId: order.id,
+        channel: 'IN_APP',
+        title: `Order Cancelled: ${order.orderNumber}`,
+        message: `${order.customerName} cancelled order before preparation. Reason: ${reason}`,
+      });
+
+      return cancelled;
     });
+
+    if (!updated) {
+      res.status(409).json({
+        error: 'This order has already been cancelled or moved into preparation.',
+      });
+      return;
+    }
 
     emitRealtimeEvent(['admin', `order:${order.orderNumber}`], {
       type: 'order:updated',

@@ -18,6 +18,7 @@ import {
   type DeliveredOrderMetrics,
   type PayoutPaymentMethod,
 } from '../utils/payroll.ts';
+import { parsePositiveIntId } from '../utils/pricing.ts';
 
 export const payrollRouter = Router();
 
@@ -372,7 +373,11 @@ payrollRouter.post('/distribute', async (req: AuthRequest, res) => {
 // PATCH /api/admin/payroll/payouts/:id - Mark a draft payout as PAID or update reference/notes
 payrollRouter.patch('/payouts/:id', async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) {
+      res.status(400).json({ error: 'Invalid payout ID.' });
+      return;
+    }
     const [existing] = await db.select().from(riderPayouts).where(eq(riderPayouts.id, id));
     if (!existing) {
       res.status(404).json({ error: 'Payout record not found.' });
@@ -385,6 +390,8 @@ payrollRouter.patch('/payouts/:id', async (req, res) => {
       update.status = b.status;
       if (b.status === 'PAID' && !existing.paidAt) {
         update.paidAt = new Date();
+      } else if (b.status === 'DRAFT') {
+        update.paidAt = null;
       }
     }
     if (b.paymentMethod) {
@@ -403,6 +410,22 @@ payrollRouter.patch('/payouts/:id', async (req, res) => {
       .set(update)
       .where(eq(riderPayouts.id, id))
       .returning();
+
+    if (existing.status !== 'PAID' && updated.status === 'PAID') {
+      const [riderRow] = await db
+        .select({ userId: deliveryPersonnel.userId })
+        .from(deliveryPersonnel)
+        .where(eq(deliveryPersonnel.id, existing.deliveryPersonnelId));
+      if (riderRow) {
+        await db.insert(notifications).values({
+          userId: riderRow.userId,
+          audience: 'DELIVERY',
+          channel: 'IN_APP',
+          title: `Salary & Commission Paid (${updated.periodLabel})`,
+          message: `Rs. ${updated.netPayableNpr.toLocaleString('en-NP')} marked as paid via ${updated.paymentMethod.replace(/_/g, ' ')}.`,
+        });
+      }
+    }
 
     emitRealtimeEvent(['admin', `delivery:${existing.deliveryPersonnelId}`, 'delivery:all'], {
       type: 'payroll:updated',

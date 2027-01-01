@@ -2,11 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Router } from 'express';
-import { asc, desc, eq } from 'drizzle-orm';
+import { and, asc, desc, eq, notInArray } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
   coupons,
   deliveryZones,
+  orderItems,
+  orders,
   productCategories,
   productCustomizations,
   products,
@@ -178,6 +180,7 @@ publicRouter.post('/coupons/validate', optionalAuth, async (req: AuthRequest, re
     await ensureSeeded();
     const code = String(req.body?.code || '').trim().toUpperCase();
     const subtotalNpr = Number(req.body?.subtotalNpr || 0);
+    const customerPhone = String(req.body?.customerPhone || '').trim();
     if (!code) {
       res.status(400).json({ error: 'Please enter a coupon code.' });
       return;
@@ -190,18 +193,39 @@ publicRouter.post('/coupons/validate', optionalAuth, async (req: AuthRequest, re
     }
 
     const c = found[0];
-    const evalResult = calculateCouponDiscount(subtotalNpr, {
-      code: c.code,
-      discountType: c.discountType as 'PERCENTAGE' | 'FIXED',
-      discountValue: c.discountValue,
-      minOrderNpr: c.minOrderNpr,
-      maxDiscountNpr: c.maxDiscountNpr,
-      firstOrderOnly: c.firstOrderOnly,
-      expiresAt: c.expiresAt,
-      usageLimit: c.usageLimit,
-      usedCount: c.usedCount,
-      isActive: c.isActive,
-    });
+    let isFirstOrder: boolean | undefined = undefined;
+    if (c.firstOrderOnly && (req.authUser || customerPhone)) {
+      const prior = await db
+        .select({ id: orders.id })
+        .from(orders)
+        .where(
+          and(
+            req.authUser
+              ? eq(orders.userId, req.authUser.id)
+              : eq(orders.customerPhone, customerPhone),
+            notInArray(orders.status, ['CANCELLED', 'REJECTED']),
+          ),
+        )
+        .limit(1);
+      isFirstOrder = prior.length === 0;
+    }
+
+    const evalResult = calculateCouponDiscount(
+      subtotalNpr,
+      {
+        code: c.code,
+        discountType: c.discountType as 'PERCENTAGE' | 'FIXED',
+        discountValue: c.discountValue,
+        minOrderNpr: c.minOrderNpr,
+        maxDiscountNpr: c.maxDiscountNpr,
+        firstOrderOnly: c.firstOrderOnly,
+        expiresAt: c.expiresAt,
+        usageLimit: c.usageLimit,
+        usedCount: c.usedCount,
+        isActive: c.isActive,
+      },
+      { isFirstOrder },
+    );
 
     if (!evalResult.valid) {
       res.status(400).json({ error: evalResult.reason || 'Coupon cannot be applied.' });
@@ -213,6 +237,11 @@ publicRouter.post('/coupons/validate', optionalAuth, async (req: AuthRequest, re
       code: c.code,
       description: c.description,
       discountNpr: evalResult.discountNpr,
+      discountType: c.discountType,
+      discountValue: c.discountValue,
+      minOrderNpr: c.minOrderNpr,
+      maxDiscountNpr: c.maxDiscountNpr,
+      firstOrderOnly: c.firstOrderOnly,
     });
   } catch (error) {
     console.error('Coupon validation error:', error);
@@ -240,6 +269,25 @@ publicRouter.post('/reviews', requireAuth, async (req: AuthRequest, res) => {
       return;
     }
 
+    const [prod] = await db.select({ id: products.id }).from(products).where(eq(products.id, productId));
+    if (!prod) {
+      res.status(404).json({ error: 'Product not found.' });
+      return;
+    }
+
+    const purchasedRows = await db
+      .select({ id: orderItems.id })
+      .from(orderItems)
+      .innerJoin(orders, eq(orderItems.orderId, orders.id))
+      .where(
+        and(
+          eq(orders.userId, req.authUser!.id),
+          eq(orderItems.productId, productId),
+          notInArray(orders.status, ['CANCELLED', 'REJECTED']),
+        ),
+      )
+      .limit(1);
+
     const [created] = await db
       .insert(reviews)
       .values({
@@ -248,7 +296,7 @@ publicRouter.post('/reviews', requireAuth, async (req: AuthRequest, res) => {
         customerName: req.authUser!.fullName,
         rating,
         comment,
-        isVerifiedPurchase: true,
+        isVerifiedPurchase: purchasedRows.length > 0,
         isApproved: true,
       })
       .returning();

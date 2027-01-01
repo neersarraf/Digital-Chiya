@@ -7,6 +7,7 @@ import {
   CalendarClock,
   Coffee,
   LayoutDashboard,
+  LogOut,
   MapPin,
   MessageCircle,
   Printer,
@@ -21,7 +22,7 @@ import {
 import type { AuthUser, DeliveryZone, OrderRecord, Product, ProductCategory } from '../types';
 import { formatNpr, type OrderStatus, type PaymentStatus, type ShopStatus } from '../utils/pricing';
 import { apiRequest, setMemorySessionToken } from '../lib/api';
-import { signInWithGoogle } from '../lib/firebase';
+import { logOutFirebase, signInWithGoogle } from '../lib/firebase';
 import {
   playKitchenChime,
   showBrowserNotification,
@@ -367,30 +368,51 @@ export function AdminDashboardView({
 
   const handleAssignRider = async (orderId: number, deliveryPersonnelId: number) => {
     if (!deliveryPersonnelId) return;
-    await apiRequest(`/api/admin/orders/${orderId}/assign`, {
-      method: 'POST',
-      requireToken: true,
-      body: JSON.stringify({ deliveryPersonnelId }),
-    });
-    await loadAll();
+    setError(null);
+    try {
+      await apiRequest(`/api/admin/orders/${orderId}/assign`, {
+        method: 'POST',
+        requireToken: true,
+        body: JSON.stringify({ deliveryPersonnelId }),
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to assign delivery rider.');
+    }
   };
 
   const handlePaymentStatus = async (orderId: number, paymentStatus: PaymentStatus) => {
-    await apiRequest(`/api/admin/orders/${orderId}/payment-status`, {
-      method: 'PATCH',
-      requireToken: true,
-      body: JSON.stringify({ paymentStatus }),
-    });
-    await loadAll();
+    setError(null);
+    try {
+      await apiRequest(`/api/admin/orders/${orderId}/payment-status`, {
+        method: 'PATCH',
+        requireToken: true,
+        body: JSON.stringify({ paymentStatus }),
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update payment status.');
+    }
   };
 
   const handleToggleCustomer = async (c: AdminCustomer) => {
-    await apiRequest(`/api/admin/customers/${c.id}`, {
-      method: 'PATCH',
-      requireToken: true,
-      body: JSON.stringify({ isActive: !c.isActive }),
-    });
-    await loadAll();
+    setError(null);
+    try {
+      await apiRequest(`/api/admin/customers/${c.id}`, {
+        method: 'PATCH',
+        requireToken: true,
+        body: JSON.stringify({ isActive: !c.isActive }),
+      });
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update customer account status.');
+    }
+  };
+
+  const handleAdminSignOut = async () => {
+    setMemorySessionToken(null);
+    await logOutFirebase().catch(() => {});
+    await onAuthChanged();
   };
 
   const filteredOrders = orders.filter((o) => {
@@ -461,6 +483,16 @@ export function AdminDashboardView({
               <span className="truncate">{label}</span>
             </button>
           ))}
+          <div className="pt-2 mt-2 border-t border-[#EFE8DC]">
+            <button
+              type="button"
+              onClick={handleAdminSignOut}
+              className="w-full px-3 py-2.5 rounded-lg text-left text-xs font-medium text-[#9E3A2F] hover:bg-[#FDF2F0] flex items-center gap-2.5 transition-colors"
+            >
+              <LogOut className="w-4 h-4 shrink-0" />
+              <span>Sign Out</span>
+            </button>
+          </div>
         </aside>
 
         {/* Main Workspace */}

@@ -3,6 +3,7 @@ import {
   Banknote,
   CheckCircle2,
   ExternalLink,
+  LogOut,
   MapPin,
   MessageCircle,
   Phone,
@@ -20,6 +21,7 @@ import {
   type RiderPeriodPayrollResult,
 } from '../utils/payroll';
 import { apiRequest, setMemorySessionToken } from '../lib/api';
+import { logOutFirebase } from '../lib/firebase';
 import { showBrowserNotification, useLiveEvents } from '../hooks/useLiveEvents';
 
 interface AssignedDelivery {
@@ -156,7 +158,15 @@ export function DeliveryDashboardView({ user, onAuthChanged }: DeliveryDashboard
       await loadDeliveries();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Status update failed.');
+    } finally {
+      // handled
     }
+  };
+
+  const handleRiderSignOut = async () => {
+    setMemorySessionToken(null);
+    await logOutFirebase().catch(() => {});
+    await onAuthChanged();
   };
 
   if (!isAuthorized) {
@@ -222,14 +232,24 @@ export function DeliveryDashboardView({ user, onAuthChanged }: DeliveryDashboard
           <p className="text-xs text-[#6B584B]">Birgunj Dispatch · {user.fullName}</p>
           <h1 className="text-3xl font-semibold text-[#231710] mt-0.5">Assigned Deliveries</h1>
         </div>
-        <button
-          type="button"
-          onClick={loadDeliveries}
-          className="px-4 py-2 rounded-lg border border-[#D8CCB8] bg-white text-xs font-semibold text-[#231710] inline-flex items-center gap-1.5"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          Refresh Queue
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={loadDeliveries}
+            className="px-4 py-2 rounded-lg border border-[#D8CCB8] bg-white text-xs font-semibold text-[#231710] inline-flex items-center gap-1.5"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Refresh Queue
+          </button>
+          <button
+            type="button"
+            onClick={handleRiderSignOut}
+            className="px-3.5 py-2 rounded-lg border border-[#E6BDB7] bg-white text-xs font-semibold text-[#9E3A2F] hover:bg-[#FDF2F0] inline-flex items-center gap-1.5"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sign Out
+          </button>
+        </div>
       </div>
 
       {/* COD Shift Cash Summary */}
